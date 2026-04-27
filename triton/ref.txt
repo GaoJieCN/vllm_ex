@@ -1,0 +1,802 @@
+我们在之前的课程中，讲到了 Attention 计算前的准备工作，包括模型的加载、服务的启动以及模型执行前必要信息的计算。现在，我们正式进入模型的执行阶段。在该阶段，我们将模型中的各个 Layer 视为算子，例如 Qwen 模型中常见的 RMSNorm 算子（作为归一化层）、MoE 算子以及 Attention 算子。
+其中最关键的算子之一就是 Attention。Attention 算子内部由多个计算过程组成，同时伴随着大量的访存操作。由于在推理过程中，Key 值和 Value 值会随着对话的进行不断累积（即 KV Cache），导致 Attention 算子中访存占用的时间比例越来越高，逐渐成为性能瓶颈。
+而且，当我们需要实现一个新算子时，直接使用 PyTorch 这种“搭积木”式的组件堆叠方式，nn.conv2d，往往达不到极致的性能要求。例如，我们无法精细化控制 PyTorch 计算过程中的算子融合、特定维度的并行粒度、SIMD 加载，以及计算与访存在流水线上的重叠（Overlapping）；
+同时也无法利用 AutoTune 等技术自动寻找算子实现中必要参数（如分块大小）的最优值。以矩阵分块实现为例，我们可以通过 AutoTune 找到最优分块大小，而直接用 PyTorch 现有功能搭建出的算子往往性能一般。作为比较，我们将以 Attention 算子为例，对比 OpenAI Triton 实现与 PyTorch 原生实现在性能上的差异。
+OpenAI Triton 定义
+OpenAI Triton 定义Triton 是一种用于并行编程的语言和编译器，旨在提供基于 Python 的编程环境，帮助开发者高效编写自定义深度神经网络（DNN）计算核（Kernel），并在现代 GPU 硬件上实现最大吞吐量。与 CUDA 的异同：Triton 在语法和语义上与 Numpy 和 PyTorch 非常相似。然而，作为一种面向硬件优化的编程语言，开发者需要关注更多底层细节，特别是内存加载和存储（Load/Store），这对在底层设备上实现高速计算至关重要。Triton 核心要素：
+- Domain-Specific Language (DSL)：一种嵌入在 Python 中的高性能 DSL。
+- Tiled Neural Network Compute：面向 GPU 体系结构特点，自动分析和实施神经网络计算的分块（Tile）。
+- JIT Compiler：基于 MLIR 的后端编译器，负责将高级描述转化为高度优化的机器码。
+Triton 既是语言，也是编译器。总的来说，Triton 是关注分块（Tile）的技术。与 PyTorch 处理全局张量视图不同，Triton 的操作对象通常是张量指针，通过手动管理内存布局和分块策略（这决定了 Kernel 性能）来获得更好的加速效果。使用 Triton 编写 Kernel 的性能下限很高，且开发周期显著缩短。Triton 有 3 个重要的特性：
+1. 以 Block（Tile）为编程粒度：更关注分块层面的组织和计算（Triton 中的 Block 对应一个计算实例，由编译器自动映射到硬件线程），而非 CUDA 中复杂的 grid -> block -> thread 层次结构。
+2. 强大的优化 Pass：编译器通过一系列内置的优化 Pass（如内存聚合、计算融合），其生成的算子性能可达到与 cuBLAS 等官方库相近的水平。
+3. 与 PyTorch 生态无缝衔接：直接接受 Torch 张量作为输入，通过其起始指针与偏移量进行灵活的存储访问。下文将展示 Triton 如何通过简单的装饰器与 PyTorch 环境高度融合。
+Triton 与 Cuda 的差异
+下图中总结了 Triton 和 CUDA 的一些关键区别。可以看出，Triton 的简洁性是以放弃部分底层控制权为代价的：例如，它将 Shared Memory（共享显存） 的分配和管理权交给编译器，而非像 CUDA 那样由开发者手动操纵每一个字节。另一个重要区别在于同步机制：无论是 Warp 间还是线程间 的同步，都由 Triton 的优化 Pass 在编译阶段自动插入同步点，以确保程序逻辑的正确性，从而避免了 CUDA 编程中常见的竞态问题。
+换句话说，Triton 编程模型的一大设计优势在于其 Block-wise（分块级） 编程方式——用户只需关注 Block（Tile）维度的计算逻辑，而无需像 CUDA 那样费力维护复杂的线程索引（Thread Indexing）。Block 内部如何调度、如何映射到具体的硬件执行单元，均由 Triton 编译器自动处理。同时，Triton 在内存合并（Coalescing）、TensorCore 利用以及向量化优化等方面均实现了自动化，极大地简化了 CUDA 编程中许多繁琐的手动优化环节，通过更高维度的抽象提升了开发效率与性能表现。
+[图片]
+在这里我们也简单的过一下Triton和Pytorch在寻址上的区别：
+[图片]
+triton 编译过程简单总结
+Triton kernel → Triton IR → LLVM IR → PTX，最终配合 runtime 运行。
+上述编译过程主要通过 @triton.jit 装饰器触发。具体而言，编译器会遍历 Python 函数的抽象语法树（AST），并利用常见的 SSA（静态单赋值）构建算法即时生成 Triton IR（一种基于 MLIR 的高层表示）。随后，编译器后端会对生成的 IR 进行一系列复杂的优化 Pass（如分块优化、算子融合和自动并行化处理），并将其进一步降级（Lowering）为 TritonGPU IR 以处理硬件相关的内存布局转换。最后，这些代码被转换为高质量的 LLVM IR，生成目标平台的 PTX 代码，并由 NVIDIA 驱动程序加载到 GPU 上最终执行。
+[图片]
+第一个 Triton 算子
+预备知识
+我们计划通过实践掌握使用Triton编写算子的技能。第一个示例是实现加法运算，该示例将使用以下三个关键接口：
+1. tl.load：用于从指针指定的内存位置加载数据。
+2. tl.store：用于将数据写入指针指定的内存位置。
+3. tl.program_id(axis)：返回当前程序实例在指定轴上的ID。axis 是一个常量，用于指定查询的轴，也可理解为该并行轴上的索引标识。
+4. 元数据（Meta）：在 Triton 中，我们经常需要向内核传递一些编译时配置参数。这些参数（如 BLOCK_SIZE）在内核函数签名中被定义为 tl.constexpr。编译器会根据这些具体数值进行死代码消除和循环展开等深度优化。
+META = {
+    'BLOCK_SIZE': 128,  # 每个块的大小
+    'ANOTHER_PARAM': 42,  # 其他参数
+    # 其他配置参数...
+}
+一维向量相加是学习Triton编程模型的入门实例。以下为示例代码，目前无需完全理解，只需对kernel的执行流程建立基本印象即可，后续我们将逐步分析。
+暂时无法在飞书文档外展示此内容
+算子实现
+完整代码见code/course8/demo.py
+def vector_add_kernel(X_ptr, Y_ptr, Z_ptr, N, BLOCK_SIZE: tl.constexpr):
+
+    # 1，定义每个线程在全局数据中的具体索引
+    pid = tl.program_id(0)
+    block_start = pid * BLOCK_SIZE
+    offsets = tl.arange(0, BLOCK_SIZE)
+    idx = block_start + offsets # 有时直接写 block_start + tl.arange(0, BLOCK_SIZE)
+    mask = idx < N
+
+    # 2，加载数据，并执行内核算法（向量加法）
+    x = tl.load(X_ptr + idx, mask=mask)
+    y = tl.load(Y_ptr + idx, mask=mask)
+    
+    # 3，执行向量加法(内核算法)
+    z = x + y                                     
+    
+    # 4，存储结果
+    tl.store(Z_ptr + idx, z, mask=mask)  
+只有正确理解内核中的 pid、block_start、offsets 和 idx 这四个概念，才能编写出正确且高效的内核代码。
+1. pid（Program ID）：当前块（Block）的唯一标识符，代表该块在整个网格（Grid）中的位置（即第几个块）。在一维网格中，可通过 pid = tl.program_id(0) 获取。我们将输入数据（大小为 N）划分为 B 个块，pid = tl.program_id(0) 即用于确定当前正在处理的是第几个块，每个块负责将两个输入向量中对应位置的元素相加得到结果。也就是说，每个块的唯一标识通过 pid = tl.program_id(axis=0) 获取。
+2. block_start：当前块在全局数据中的起始位置索引，用于确保各块处理的数据范围互不重叠且完整覆盖整个数据集。计算公式为 block_start = pid * BLOCK_SIZE。
+3. offsets：表示当前块内每个线程相对于块起始位置的偏移量，用于帮助每个线程计算其在全局数据中的具体索引。通过 offsets = tl.arange(0, BLOCK_SIZE) 生成，用于索引块内的所有位置。
+4. idx：表示每个线程在全局数据中的具体索引，用于加载和存储数据，确保每个线程处理唯一的数据元素。计算公式为 idx = block_start + offsets。注意，这里的 idx 是一个向量，代表了该分块负责的一组全局位置。
+5. mask = idx < N：用于创建掩码，防止线程访问超出数据范围之外的元素。例如，若总数据量为 999，分为 4 个块，每个块处理 256 个数据，则最后一个块若不使用掩码便会出现越界访问。
+为了更好的理解上述 4 个变量的关系和值意义，可通过一个实例。假设我们有一个向量长度为 N = 10，BLOCK_SIZE = 4，则内核执行后，各变量内容如下。从下表可以看出一共处理了N=10个元素，mask的作用就是在分块加载的时候屏蔽掉超出范围的索引。
+Block ID (pid)
+block_start
+offsets
+idx (global index)
+0
+0×4=0
+[0,1,2,3]
+[0,1,2,3]
+1
+1×4=4
+[0,1,2,3]
+[4,5,6,7]
+2
+2×4=8
+[0,1,2,3]
+[8,9,10,11] (mask applied for N=10)
+总的来说，以上流程的关键步骤可归纳为：加载两个输入操作数、执行计算操作、将结果写回目标位置。
+ # 加载数据
+x = tl.load(X_ptr + idx, mask=mask)           # 加载 X 的值
+y = tl.load(Y_ptr + idx, mask=mask)           # 加载 Y 的值
+# 执行向量加法(内核算法)
+z = x + y                                     # 执行加法
+# 存储结果
+tl.store(Z_ptr + idx, z, mask=mask)           # 存储结果到 Z
+main 函数调用
+编写完上述 kernel 后，我们需要通过 main 函数进行调用。调用时需传入两个作为向量加法输入的 torch.Tensor 和一个用于存放结果的 torch.Tensor。也就是说，main 函数的作用包括：初始化张量、进行 GPU 预热、执行 Triton 向量加法并记录时间、执行 PyTorch 向量加法并记录时间，以及验证结果并输出性能对比。
+完整代码见 code/course8/demo.py
+def vector_add_kernel(X_ptr, Y_ptr, Z_ptr, N, BLOCK_SIZE: tl.constexpr):
+    ...
+    ...
+    
+    
+def vector_add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Python wrapper for the Triton kernel."""
+    assert x.is_cuda and y.is_cuda
+    assert x.shape == y.shape
+    N = x.numel()
+    z = torch.empty_like(x)
+
+    # 配置 grid：每个 block 处理 BLOCK_SIZE 个元素
+    BLOCK_SIZE = 1024
+    grid = lambda meta: (triton.cdiv(N, BLOCK_SIZE),)
+
+    # 启动 kernel
+    vector_add_kernel[grid](x, y, z, N, BLOCK_SIZE=BLOCK_SIZE)
+
+    return z
+kernel 在实际执行时会被重复调用多次，每次处理输入数据的一部分，直至所有输入处理完成。然而，kernel 内部并未使用 for 循环实现上述过程，原因在于这些不同数据段的处理实际上是并行执行的。
+- program_id 相当于虚拟 for“循环”中的索引（即第几次循环）。axis=0 表示该“循环”只有一层，axis=1 则表示有两层，依此类推。在此示例中，我们通过 program_id(0) 获取分块的索引：若共有 B 个块，每个块包含 block_size 个数据，则 program_id(0) 即对应当前块的索引。
+- grid 用于指定分块计算的总块数。若数据总量为 N，每个块的大小为 BLOCK_SIZE，则分块数量 grid 为 N / BLOCK_SIZE。
+- BLOCK_SIZE 用于定义每次内核执行时加载的内存/元素数量。
+在 Triton 中，内核函数是并行执行的，每个内核负责处理不同的数据范围。内核的执行数量与分块数量相关，多内核并行实际上就是多块并行——即多个块可在不同的多处理器（SMs）上同时运行，而每个块内的线程也在其所属的 SM 上并行执行。
+小结
+Triton巧妙地将Python的直观语法与GPU的高性能计算能力相结合，为传统GPU开发模式带来了革新。与直接编写复杂的CUDA代码不同，Triton使开发者能够以类似Python的高级抽象方式描述并行计算逻辑，而无需深入底层硬件细节。
+更复杂的 Softmax 算子
+Softmax 函数是一种广泛应用于机器学习，特别是在多分类问题中的激活函数。它的作用是将任意实数向量转换为概率分布，并确保所有输出概率之和为 1。给定输入 $$x\in R^{M\times N}$$，执行逐行 Softmax（对于二维张量，逐行计算对应维度 dim = 1）。
+给定输入张量 $$x \in R^{M \times N}$$，执行逐行 Softmax（即针对二维张量的维度 dim = 1 进行计算）。为了保证计算的数值稳定性（防止 $$\exp$$ 函数溢出），在底层实现中通常采用 Safe Softmax 形式，其公式如下：
+pytorch 中 softmax 实现的 c++ 代码在 Softmax.cpp
+$$\text{Softmax}(x_i) = \frac{\exp(x_i)}{\sum_{j=1}^{n} \exp(x_j)} \\
+\text{LogSoftmax}(x_{i}) = \log\left(\frac{\exp(x_i) }{ \sum_j \exp(x_j)} \right)$$
+其中：
+- $$x_i$$ 是输入向量中的第 $$i$$ 个元素。
+- $$n$$ 是输入向量的长度。
+- 输出的每个值都是在 0 到 1 之间，并且所有输出值的总和为 1，表示概率分布。
+torch实现
+原生 softmax 算子如下：
+import torch
+
+def naive_softmax(x):
+    """Compute row-wise softmax of X using native pytorch
+
+    We subtract the maximum element in order to avoid overflows. Softmax is invariant to
+    this shift.
+    # in total: read 5MN + 2M elements ; wrote 3MN + 2M elements
+    """
+    # 先对每行求一个最大值
+    x_max = x.max(dim=1)[0] # read  MN elements ; write M  elements
+    # 每行各自减去最大值
+    z = x - x_max[:, None] # read MN + M elements ; write MN elements
+    numerator = torch.exp(z) # read  MN elements ; write MN elements
+    # 对指数后的结果进行累加，得到分母denominator
+    denominator = numerator.sum(dim=1) # read  MN elements ; write M  elements
+    ret = numerator / denominator[:, None]  # read MN + M elements ; write MN elements
+    
+    return ret
+naive_softmax 函数实现了行级（row-wise）的 softmax 计算，具体步骤如下：
+1. x_max = x.max(dim=1)[0]：x.max(dim=1) 返回每一行的最大值及对应索引，[0] 表示仅取最大值部分。
+2. z = x - x_max[:, None]：为提升数值稳定性，减去每行的最大值，避免计算 exp 时出现溢出。[:, None] 将 x_max 从形状 (M,) 扩展为 (M, 1)，以便进行广播减法。
+3. numerator = torch.exp(z)：计算 exp(z) 作为分子部分。
+4. denominator = numerator.sum(dim=1)：计算每行的和作为分母部分。
+5. ret = numerator / denominator[:, None]：分子除以分母，得到 softmax 结果。
+需要注意的是，代码注释中提到的数据访问量：计算 y = naive_softmax(x)，总读取量为 5MN + 2M 个元素，总写入量为 3MN + 2M 个元素，总内存访问量（MAC）为 8MN + 4M。
+Triton实现
+上述 native 实现 MAC 过大，明显不够高效，因此需要考虑使用一个自定义的融合内核，只读取一次 $$X$$ 并在芯片上完成所有计算。这样只需要一次读取和写回 $$X$$ 的字节数，理论上可以达到大约 $$4 = (8MN + 4M) / 2MN$$ 倍的加速效果。虽然 “torch.jit.script” 标志旨在自动实现这种“内核融合”，但它依然存在一些不足（后面分析）。
+那么问题来了，和前面处理一维向量不同，二维矩阵数据如何读取和加载呢？办法是让  triton 程序在给定步幅大小的情况下迭代每一行。需要注意的是，Triton有一个重要限制：每个块的元素数量必须是 2 的幂次方。因此，如果要处理任意形状的输入矩阵，我们需要在内部对每一行进行“填充”，并确保内存操作的正确性。
+暂时无法在飞书文档外展示此内容
+@triton.jit
+def softmax_kernel(input_ptr, output_ptr, input_row_stride, 
+                output_row_stride, n_cols, BLOCK_SIZE:: tl.constexpr):
+    # 一个块处理一行元素，idx 表示第几行，每行之间的处理是并行的
+    row_idx = tl.program_id(0) 
+    # 步幅表示我们需要增加指针多少才能前进 1 行
+    row_start_ptr = input_ptr + row_idx * input_row_stride 
+    # 块大小是大于 n_cols 的下一个 2 的幂，因此我们可以将每一行放在一个块中
+    col_offsets = tl.arange(0 , BLOCK_SIZE) 
+    input_ptrs = row_start_ptr + col_offsets 
+    
+    # 这一行中所有元素的内存地址向量。
+    # using a mask since BLOCK_SIZE may be > than n_cols
+    row = tl.load(input_ptrs, mask=col_offsets < n_cols）
+
+    row_minus_max = row - tl.max(row, axis=0)
+    numerator = tl.exp(row_minus_max)
+    denominator = tl.sum(numerator, axis=0)
+    softmax_output = numerator / denominator
+
+    # 将结果行数据写入到指定地址范围中
+    out_row_ptr = output_ptr + row_idx * output_row_stride
+    output_ptrs = out_row_ptr + col_offsets
+    tl.store(output_ptrs, softmax_output, mask=col_offsets < n_cols)
+
+def softmax(x):
+    n_rows, n_cols = x.shape
+    y = torch.empty_like(x)
+    BLOCK_SIZE = triton.next_power_of_2(n_cols)
+    # grid = lambda meta: (triton.cdiv(n_rows*n_cols, meta['BLOCK_SIZE']),)
+
+    # 增加每行分配的 warp 数量（num_warps）
+    num_warps = 4
+    if BLOCK_SIZE >= 2048:
+        num_warps = 8
+    if BLOCK_SIZE >= 4096:
+        num_wraps = 16
+
+    softmax_kernel[n_rows](x, 
+        y, 
+        x.stride(0), 
+        y.stride(0), 
+        n_cols, 
+        num_warps=num_warps,
+        BLOCK_SIZE = BLOCK_SIZE)
+
+    return y
+也就是说，Triton 的执行单元 block（上例中共有 n_rows 个）中，每个 block 负责对输入矩阵的一行进行 softmax 计算。因此，后续一个明显的优化方向是让单个执行单元负责处理多行的 softmax 运算。
+另外，为什么列偏移使用 tl.arange(0, BLOCK_SIZE) 而不是 tl.arange(0, n_cols)？
+- 在 Softmax 内核中，每个程序（线程块）负责处理输入矩阵的一行，而 BLOCK_SIZE 决定了每行数据中每个程序一次性处理的列数。
+- 之所以使用 BLOCK_SIZE 而不是实际的列数 N，是因为在实际应用中矩阵列数可能各不相同。通过设置 BLOCK_SIZE = triton.next_power_of_2(n_cols)（例如 32、64、128 等 2 的幂次），可以确保内存访问对齐（GPU 的内存访问通常需要对齐到特定边界，如 32 字节），从而减少内存访问开销，提高带宽利用率。
+- 从图中也可以看出，BLOCK_SIZE 可能比实际行长度更大，因此我们需要在 tl.load 中配合掩码（mask）来避免加载超出有效范围的值。
+暂时无法在飞书文档外展示此内容
+最终，我们的比较结果体现在 code/course8/softmax.py 文件中。Triton 实现与前述 PyTorch 实现的计算结果完全一致，并且获得了显著的性能提升，其速度比 PyTorch 实现高出 4 倍以上。
+============================================================
+⏱️  Performance Benchmark (shape=1024x1024)
+============================================================
+PyTorch:   0.672 ms
+Triton V1: 0.163 ms
+Speedup V1 over Torch: 4.11x
+实现 Matmul 算子
+矩阵计算的原理
+矩阵乘法是线性代数中的基本操作之一，定义如下：
+给定两个矩阵 A 和 B，其中 A 的维度为 (M × K)，B 的维度为 (K × N)，则它们的乘积 C = A × B 的维度为 (M × N)，且 C 中的元素 C[i][j] 由以下公式计算：
+$$C[i][j] = \sum_{k=1}^{K} A[i][k] \times B[k][j]$$
+矩阵计算过程举例如下图所示：
+[图片]
+不带任何优化的矩阵乘法 python 代码如下所示:
+def matrix_multiply(A, B):
+    # A B 都是二维列表
+    rows_A = len(A)
+    cols_A = len(A[0])
+    rows_B = len(B)
+    cols_B = len(B[0])
+    assert cols_A == rows_B
+    # 初始化矩阵 C，形状为 [rows_A, cols_B]
+    C = [0 for _ in range(cols_B)] for _ in range(rows_A)
+    for i in range(rows_A):
+        for j in range(cols_B):
+            for k in range(rows_B):
+                C[i][j] += A[i][k] * B[k][j]
+
+    return C
+在进行矩阵乘法时，通常需要使用三重嵌套循环来正确组合矩阵元素。实现通用矩阵乘法（GEMM）需要在 $$M$$ 和 $$N$$ 维度上进行迭代，同时在共享维度 $$K$$ 上进行共同迭代。
+共同迭代意味着在矩阵相乘过程中，矩阵 A 和 B 在共享维度 $$K$$ 上同时进行遍历。根据嵌套循环中共同迭代所在的位置，矩阵乘法的数据流会呈现不同特征：
+- 内积法（IP，Inner Product）：将共同迭代置于最内层循环。该方法聚焦于结果矩阵中的单个元素，通过在共享维度上迭代累加其值。此方式一次生成一个完整的结果元素，无需合并部分和。
+- 外积法（OP，Outer Product）：将共同迭代置于最外层循环。该方法通过矩阵 A 的一行与矩阵 B 的一列相乘生成一个完整矩阵，随后将多个矩阵结果合并得到最终结果。此方式一次生成多个部分和，因此需要硬件支持合并操作，且可能增加内存访问量。
+- Gustavson 算法（Gust）：将共同迭代置于中间循环。该方法计算当前 A 的一行与 B 的一列的部分和，随后将这些部分和聚合为最终结果。
+除了在共享维度 $$K$$ 上共同迭代外，遍历 $$M$$ 和 $$N$$ 维度的顺序也会影响计算模式。对于每种数据流（IP、OP 和 Gustavson），改变 $$M$$ 和 $$N$$ 的循环顺序可以产生两种不同的计算模式。因此总共有六种可能的变体。
+选择不同的变体主要取决于数据重用的效率。在计算过程中，重用已加载到高速内存（如缓存）中的数据能够显著提升效率。通过优先保持特定维度数据驻留在处理单元附近，可以实现更高效的数据重用，从而优化整体计算性能。下图展示了三种不同的数据流模式。
+[图片]
+分块矩阵乘法
+虽然经验证，上述矩阵乘法函数的结果正确，但其性能明显不足。此时可考虑采用分块矩阵乘法（Tiled Matrix Multiplication），即将矩阵划分为多个块，每次仅计算其中部分内容。分块的主要目的是优化访存模式，通过将计算限制在特定数据区域内，提高数据局部性，从而提升缓存利用率并改善整体性能。分块矩阵乘法的伪代码如下所示：
+# Do in parallel
+for m in range(0, M, BLOCK_SIZE_M):
+  # Do in parallel
+  for n in range(0, N, BLOCK_SIZE_N):
+    acc = zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=float32)
+    for k in range(0, K, BLOCK_SIZE_K):
+      a = A[m : m+BLOCK_SIZE_M, k : k+BLOCK_SIZE_K]
+      b = B[k : k+BLOCK_SIZE_K, n : n+BLOCK_SIZE_N]
+      acc += dot(a, b)
+    C[m : m+BLOCK_SIZE_M, n : n+BLOCK_SIZE_N] = acc
+注意，这里的代码更多的是为了表现矩阵乘法的思路，更详细的 c++ 实现可以参考这里。
+用分块（Block）的方法，将大矩阵划分为更小的子块，逐块进行乘法计算并累加结果。矩阵子块乘法（acc += dot(a, b)）：
+- dot(a, b)：这是两个矩阵子块 a 和 b 的乘积，即矩阵乘法操作。
+- 每次计算的结果累加到 acc 中，确保不同的 k 块对的结果都正确累加到 acc。
++——--+—-——+     +——--+—-——+     +——————————---+—-—————————-—+
+| A1 | A2 |     | B1 | B2 |     | A1.B1+A2.B3 | A1.B2+A2.B4 |
++——--+—-——+ dot +——--+—-——+  =  +——————————---+—-—————————-—+
+| A3 | A4 |     | B3 | B4 |     | A3.B1+A4.B3 | A3.B2+A4.B4 |
++——--+—-——+     +——--+—-——+     +——————————---+—-—————————-—+
+分块矩阵乘法原理的如下图所示：​
+[图片]
+小块矩阵结果如下所示：
+[图片]
+Python 完整矩阵乘法及分块矩阵乘法优化的代码如下所示:
+import torch,time
+import numpy as np
+
+
+def matrix_multiply(A, B):
+    # A B 都是二维列表
+    rows_A = len(A)
+    cols_A = len(A[0])
+    rows_B = len(B)
+    cols_B = len(B[0])
+    assert cols_A == rows_B
+    # 初始化矩阵 C，形状为 [rows_A, cols_B]
+    C = [[0 for _ in range(cols_B)] for _ in range(rows_A)]
+    for i in range(rows_A):
+        for j in range(cols_B):
+            for k in range(rows_B):
+                C[i][j] += A[i][k] * B[k][j]
+
+    return C
+
+def block_matrix_multiply(A, B, block_size_m, block_size_n, block_size_k):
+    # 获取矩阵 A 和 B 的维度
+    M, K = A.shape
+    K_b, N = B.shape
+    
+    assert K == K_b, "矩阵 A 的列数必须等于矩阵 B 的行数"
+
+    # 初始化结果矩阵 C
+    C = np.zeros((M, N), dtype=np.float32)
+
+    # 分块矩阵乘法
+    for m in range(0, M, block_size_m):
+        for n in range(0, N, block_size_n):
+            # 初始化累加器块
+            acc = np.zeros((block_size_m, block_size_n), dtype=np.float32)
+            for k in range(0, K, block_size_k):
+                # 取矩阵 A 和 B 的子块
+                a_block = A[m:m+block_size_m, k:k+block_size_k]
+                b_block = B[k:k+block_size_k, n:n+block_size_n]
+                
+                # 累加块的矩阵乘法结果
+                acc += np.dot(a_block, b_block) # 本质上就是小块矩阵乘法
+            
+            # 将累加结果赋值给结果矩阵 C 的对应子块
+            C[m:m+block_size_m, n:n+block_size_n] = acc
+
+    return C
+
+if __name__ == "__main__":
+    # 示例矩阵
+    M, K, N = 9, 12, 15  # A 是 MxK 矩阵，B 是 KxN 矩阵
+    A = np.random.rand(M, K).astype(np.float32)  # 生成随机矩阵 A
+    B = np.random.rand(K, N).astype(np.float32)  # 生成随机矩阵 B
+    
+    # 分块大小
+    block_size_m = 3
+    block_size_n = 3
+    block_size_k = 4
+    
+    start_time = time.time()
+    C_python = matrix_multiply(A, B) # 普通矩阵乘法
+    matmul_time = time.time() - start_time
+    
+    start_time = time.time()
+    C_block = block_matrix_multiply(A, B, block_size_m, block_size_n, block_size_k) # 调用分块矩阵乘法
+    block_matmul_time = time.time() - start_time
+    
+    start_time = time.time()
+    C_np = np.dot(A, B) # numpy 矩阵乘法
+    np_matmul_time = time.time() - start_time
+    
+    # print("NumPy 矩阵乘法结果:\n", C_python)
+    # print("分块矩阵乘法结果:\n", C_block)
+    # print("NumPy 矩阵乘法结果:\n", C_np)
+    
+    # 验证两者结果是否相等
+    if np.allclose(C_block, C_np, atol=1e-6) and np.allclose(C_python, C_np, atol=1e-6) :
+        print("\n结果验证通过: 分块矩阵乘法和普通矩阵乘法与 NumPy 结果一致！")
+    else:
+        print("\n结果验证失败: 分块矩阵乘法普通矩阵乘法与 NumPy 结果不一致。")
+        
+    # 输出时间
+    print(f"python matmul 时间: {matmul_time * 1000:.2f} ms")
+    print(f"Python block matmul 时间: {block_matmul_time * 1000:.2f} ms")
+    print(f"numpy matmul 时间: {np_matmul_time * 1000:.2f} ms")
+缓存命中率（Cache Hit Rate）是衡量缓存系统性能的一个重要指标，表示缓存请求中成功命中的比例，即从缓存中直接读取数据的次数占总访问次数的百分比。
+暂时无法在飞书文档外展示此内容
+triton 版本实现如下所示，完整代码见code/course8/matmul.py
+@triton.jit
+def _fused_linear_kernel_fwd(
+        x_ptr,  # 输入数据矩阵首元素指针
+        w_ptr,  # 权重矩阵首元素指针
+        z_ptr,  # 输出结果地址
+        M, N, K,  # Matrix dimensions
+        BLOCK_SIZE_M: tl.constexpr = 128,  # 块大小
+        BLOCK_SIZE_N: tl.constexpr = 128,
+        BLOCK_SIZE_K: tl.constexpr = 64,
+):
+    # 对于每个triton block的二维坐标
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    # 一个triton block的处理范围（在M,N轴上)
+    # 生成当前块处理的行索引 (offs_m) 和 列索引 (offs_n)
+    # [:, None] 将向量转为 (BLOCK_SIZE_M, 1) 的列向量
+    # [None, :] 将向量转为 (1, BLOCK_SIZE_N) 的行向量
+    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)[:, None]
+    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)[None, :]  # 形状为 (1, BLOCK_SIZE_N)。
+
+    z = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    # 在k轴上进行一个分块归约
+    for k in range(0, K, BLOCK_SIZE_K):
+        x_k = tl.arange(0, BLOCK_SIZE_K)[None, :] + k
+        # tl.load()加载了一个块，加载的是一个范围(offs_m，xk)
+
+        # x_k = tl.arange(0, BLOCK_SIZE_K)[None, :] + k，k是现在处理块的一个起始地址，
+        x = tl.load(x_ptr + offs_m * K + x_k, mask=(offs_m < M) & (x_k < K), other=0.0)
+        x = x.to(tl.float16)
+
+        w_k = tl.arange(0, BLOCK_SIZE_K)[:, None] + k
+        # tl.load加载的是(w_k,offs_n)
+        w = tl.load(w_ptr + w_k * N + offs_n, mask=(w_k < K) & (offs_n < N), other=0.0)
+        w = w.to(tl.float16)
+        # 分块相乘
+        z = tl.dot(x, w, acc=z)
+    # 一个triton block计算的结果大小是block_m×block_n
+    z_offset = offs_m * N + offs_n
+    z_mask = (offs_m < M) & (offs_n < N)
+
+    tl.store(z_ptr + z_offset, z, mask=z_mask)
+
+1. 计算 M 轴和 N 轴上的偏移，用于加载后续的 A/B 矩阵分块。过 [:, None] 和 [None, :]，offs_m 和 offs_n 相互组合，形成了一个二维的坐标矩阵，代表了当前块在输出矩阵$$Z$$ 中的逻辑位置。
+offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)[:, None]
+offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)[None, :] # 形状为 (1, BLOCK_SIZE_N)。
+2. 确定 M 轴和 N 轴上的偏移后，我们沿 K 轴滑动以进行迭代计算。矩阵乘法的本质是内积之和。为了计算$$Z_{i,j}$$，需要遍历 $$X$$ 的行和 $$W$$ 的列。代码在 $$K$$ 维度上进行了分块：
+for k in range(0, K, BLOCK_SIZE_K):
+    x_k = tl.arange(0, BLOCK_SIZE_K)[None, :] + k
+    # tl.load()加载了一个块，加载的是一个范围(offs_m，xk)
+3. 确定 M 轴和 K 轴上的偏移及大小后（尤其是K轴，是逐个块滑动的），开始加载 A 的分块，其范围为 [offs_m : offs_m + BLOCK_SIZE_M, k : k + BLOCK_SIZE_K]。
+x = tl.load(x_ptr + offs_m * K + x_k, mask=(offs_m < M) & (x_k < K), other=0.0)
+x = x.to(tl.float16)
+4. 同理，随后加载 B 矩阵的分块，其范围为 [k : k + BLOCK_SIZE_K, offs_n : offs_n + BLOCK_SIZE_N]。对于 $$W$$：w_k * N 定位到行，+ offs_n 定位到该行的具体列。
+w_k = tl.arange(0, BLOCK_SIZE_K)[:, None] + k
+# tl.load加载的是(w_k,offs_n)
+w = tl.load(w_ptr + w_k * N + offs_n, mask=(w_k < K) & (offs_n < N), other=0.0)
+w = w.to(tl.float16)
+5. 将分块 A 与分块 B 相乘，结果写入 Z 中。
+z = tl.dot(x, w, acc=z)
+6. 将分块计算结果写回输出矩阵 C 的对应位置。循环结束后，z 存储了完整的$$X \times W$$ 的子块结果，
+最后一步将其按照计算好的二维偏移地址写回到 z_ptr 指向的地址中。
+z_offset = offs_m * N + offs_n
+z_mask = (offs_m < M) & (offs_n < N)
+
+tl.store(z_ptr + z_offset, z, mask=z_mask)
+实现 Attention 算子
+单头注意力机制
+由于部分同学可能不熟悉自注意力机制，我们先简要介绍其计算公式。以下是自注意力机制的核心公式，其中 Q、K、V 为输入矩阵，d_k 表示 K 的维度，softmax 为 softmax 函数，Attention 为自注意力机制的输出。Q、K、V 的维度均为 (batch_size, seq_length, dim)：
+$$\text{Attention}(Q, K, V) = \text{softmax}(\frac{QK^T}{\sqrt{d_k}})V$$
+在计算 Q 矩阵与 K 矩阵相乘时，需要先对 K 矩阵进行转置，再进行矩阵乘法。由于本课程侧重于工程实践，我们将不过多涉及数学推导，重点在于理解公式的来源及其实际应用方法。
+多头自注意力机制
+另外还有一个多头自注意力机制，这个机制是说，我们把Q，K，V 矩阵分成多个头，然后每个头都进行自注意力机制的计算，最后把每个头的注意力计算结果拼接起来。有公式为： (batch_size, seq_length, num_head, head_dim)。
+$$\text{Attention}(Q, K, V) = \text{concat}(\text{head}_1, \text{head}_2, \ldots, \text{head}_h)$$
+$$head_i = \text{Attention}(Q_i, K_i, V_i)，Q_i, K_i, V_i 是 Q, K, V 矩阵的第i个头。$$
+另外值得说明的是，在计算Attention的时候，我们常常会使用一个mask矩阵，这个矩阵的作用是防止模型看到未来的信息，mask的维度为(batch_size, seq_length, seq_length)，其中seq_length是Q矩阵的序列长度，它的值是一个下三角矩阵，其中对角线及以下的值为1，其他值为0，加上mask的公式为：
+$$\text{Attention}(Q, K, V, mask) = \text{softmax}(\frac{QK^T}{\sqrt{d_k}} + mask)V$$
+暂时无法在飞书文档外展示此内容
+torch实现
+我们现在将使用pytorch实现一个多头自注意力机制，这里我们只需要跟着公式一步步实现就可以了，代码如下，如公式所说的那样，该函数传入分别传入Q, K, V矩阵，以及softmax的缩放因子sm_scale，以及mask矩阵。
+1. 计算Q和K的乘积，得到注意力分数矩阵attn_scores，然后乘以softmax的缩放因子sm_scale，对应公式的部分为$$\frac{QK^T}{\sqrt{d_k}}$$
+2. mask矩阵如果存在，它将用于遮挡未来信息，也就是说将attn_scores矩阵中mask为0的位置填充为负无穷。
+3. 使用softmax函数对注意力分数矩阵attn_scores进行归一化处理。对应公式为：
+$$softmax(\frac{QK^T}{\sqrt{d_k}}+mask)$$
+4. 计算注意力输出out，将注意力分数矩阵attn_weights与V矩阵相乘。对应公式为：
+def standard_attention(Q, K, V, sm_scale, mask=None):
+    """
+    标准的 PyTorch 实现的自注意力机制。
+    
+    Args:
+        Q (torch.Tensor): 查询张量，形状 (batch_size, num_heads, seq_length, head_dim)
+        K (torch.Tensor): 键张量，形状 (batch_size, num_heads, seq_length, head_dim)
+        V (torch.Tensor): 值张量，形状 (batch_size, num_heads, seq_length, head_dim)
+        sm_scale (float): Softmax 缩放因子
+        mask (torch.Tensor, optional): 遮罩张量，形状 (batch_size, num_heads, seq_length, seq_length)
+    
+    Returns:
+        torch.Tensor: 注意力输出，形状与 Q 相同
+    """
+    # 计算 QK^T
+    attn_scores = torch.matmul(Q, K.transpose(-2, -1)) * sm_scale  # (batch_size, num_heads, seq_length, seq_length)
+    
+    if mask is not None:
+        attn_scores = attn_scores.masked_fill(mask == 0, float('-inf'))
+    
+    attn_weights = F.softmax(attn_scores, dim=-1)
+    
+    # 计算注意力输出
+    out = torch.matmul(attn_weights, V)  # (batch_size, num_heads, seq_length, head_dim)
+    
+    return out
+Flash Attention 实现拆解
+配套代码见：code/course8/attention.py
+论文中的公式
+[图片]
+Triton 实现
+在公式中我们可以看出，Q被分为T_r块，K和V被分为T_c块，O被分为T_r块，切分的维度是Q,K,V矩阵的seq_length维度，B_r和B_c是分块的大小，M是SRAM的大小，d是Q, K, V的dim维度。虽然都是沿着seq_length维度进行切分，但Q和（K, V）的切分方式不相同。
+从本章的 flashattention.py 中可以看出来，我们配置二维网格，第 0 维网格用于配置在 seq_length 维度上的分块大小，第 1 维网格用于配置 batch_size 和 head 的数量。所以在当前执行的 kernel 中，我们用 pid 的不同维度来索引 Q 矩阵在 seq_length 维度上的分块。见代码：
+ # 这里有一个隐形的遍历（用triton的并行实现），对seq_len维度上的一个遍历
+ m_offs = block_m_idx * BLOCK_M_SIZE + m_range_offs
+ ...
+ q_offs = (cur_batch_idx * q_batch_stride 
+        + cur_head_idx * q_heads_stride
+        + (m_offs[:, None] * q_seq_stride + dhead_range_offs[None,:] * q_dim_stride))
+
+ o_offs = (cur_batch_idx * out_batch_stride 
+        + cur_head_idx * out_heads_stride
+        + (m_offs[:,None] * out_seq_stride + dhead_range_offs[None,:] * out_dim_stride))
+        
+ # m_offs[:, None] * q_seq_stride 这里相当于在对query做一个分块，分块的大小是br
+从代码中可以看出，我们取得了q矩阵在seq_len维度上一块长度为BLOCK_M_SIZE的块，分块的范围(i × br, i × br + br - 1)，对于o矩阵同理。因为q, o矩阵划分的大小是一样的。
+q_ptrs = q_ptr + q_offs
+o_ptrs = o_ptr + o_offs 
+[图片]
+在上面的这个公式中，我们进行了一个二维遍历，针对以j为索引的遍历，我们在triton中继续采用循环的方式，而对于以i为索引的遍历，我们则采用triton的网格来配置，就像我们上面说的在q维上我们用第0维上的pid来确定seq_len维度上的分块位置。根据流程：
+1. 我们先需要把Q, K分别加载到SRAM中，有如下的代码。此处的循环就是我们在上面所说的以j作为索引的循环，我们将block_n_offs作为索引，将k_ptrs作为加载的指针，同时以k_seq_stride作为步长，对k值进行加载。
+[图片]
+ # 对j轴的一个遍历，BLOCK_N_SIZE一个bc
+ for block_n_start_idx in range(0, n_size, BLOCK_N_SIZE):
+    block_n_offs = block_n_start_idx + n_range_offs
+    k_mask = block_n_offs[:, None] < n_size
+    # 加载的k大小是(bc, dim)
+    k = tl.load(k_ptrs + block_n_start_idx * k_seq_stride, mask=k_mask, other=0.0)
+    
+    qk = tl.zeros((BLOCK_M_SIZE, BLOCK_N_SIZE), dtype=tl.float32)
+    qk += tl.dot(q, tl.trans(k))
+1. 计算注意力分数矩阵，已知计算公式$$S_{i,j} = Q_i K_j^T$$
+$$S_{i,j}$$ 是注意力分数矩阵
+$$Q_i$$ 是查询矩阵的第i个块
+$$K_j$$ 是键矩阵的第j个块
+qk = tl.zeros((BLOCK_M_SIZE, BLOCK_N_SIZE), dtype=tl.float32)
+qk += tl.dot(q, tl.trans(k))
+2. 计算注意力分数qk中每行的最大值，已知计算公式$$m̃_{i,j} = \text{rowmax}(S_{i,j})$$
+$$m̃_{i,j}$$是注意力分数（当前子块）每行的最大值
+$$S_{i,j}$$ 是注意力分数矩阵，等于Q和K子块的矩阵乘
+# 计算每行的最大值，用于数值稳定性
+# qk (S_{i,j}): Q和K的乘积子块，形状为 [BLOCK_M_SIZE, BLOCK_N_SIZE]，维度等于br×bc
+# l_j (m̃_{i,j}): 每行的最大注意力分数，形状为 [BLOCK_M_SIZE]
+l_j = tl.max(qk, 1) # l_j 等于m_{ij}
+3. 计算缩放后的注意力分数$$P̃_{i,j}
+
+$$ 和注意力分数每行之和（后续用于归一化）的 $$ℓ̃_{i,j}$$，有对应公式为：
+$$P̃_{i,j} = \exp(S_{i,j} - m̃_{i,j})
+\\[1em]
+ℓ̃_{i,j} = \text{rowsum}(P̃_{i,j})$$
+已知：
+$$P̃_{i,j}$$ 是经过缩放后的注意力分数
+$$S_{i,j}$$ 是原始注意力分数矩阵
+$$m̃_{i,j}$$ 是$$S_{ij}$$每行的最大值（当前子块）
+$$ℓ̃_{i,j}$$  是缩放后每行注意力分数的和（当前子块）
+# 计算经过缩放的注意力分数
+# qk (S_{i,j}): Q和K的乘积子块
+# l_j (m̃_{i,j}): 子块每行的最大值
+# numerators (P̃_{i,j}): 经过指数化和缩放的注意力分数
+numerators = tl.exp(qk - l_j[:, None]) # 得到分块的归一化项
+
+# 计算归一化项
+# d_j (ℓ̃_{i,j}): 注意力分数每行的和，用于后续的softmax归一化
+d_j = tl.sum(numerators, 1)
+4. 更新计算注意力分数中的行最大值$$m^{new}_i$$，对应公式为：$$m^{new}_i = \max(m_i, m̃_{i,j})$$
+# 更新每行的最大值
+# l_i (m_i): 当前历史的最大值
+# l_j (m̃_{i,j}): 新计算的子块最大值
+# l_new (m^new_i): 更新后的最大值，取两者中的较大者
+l_new = tl.maximum(l_i, l_j)
+5. 随后我们就需要更新$$\ell^{new}_i $$，也就是更新归一化项，对应公式为：
+$$\ell^{new}_i = e^{m_i - m^{new}_i} \ell_i+e^{m^{new}_i-m_i} \tilde{\ell}_{i,j}$$
+l_new = tl.maximum(l_i, l_j)  # m^new_i = max(m_i, m̃_{i,j})
+
+# 计算缩放因子
+# alpha: 对历史数据的缩放系数 exp(m_i - m^new_i)
+alpha = tl.exp(l_i - l_new)
+# beta: 对新数据的缩放系数 exp(m̃_{i,j} - m^new_i)
+beta = tl.exp(l_j - l_new)
+
+# 更新归一化项
+# d_i: 历史累积的归一化项
+# d_j: 新计算的归一化项
+# d_new: 更新后的归一化项 = alpha * d_i + beta * d_j
+d_new = alpha * d_i + beta * d_j
+6. 更新输出O矩阵
+$$\begin{aligned}
+&  O_i \leftarrow \text{diag}(\ell^{new}_i)^{-1}(\text{diag}(\ell_i)e^{m_i - m^{new}_i} O_i 
+ +\, e^{\tilde{m}_{i,j}-m^{new}_i}\tilde{P}_{i,j}V_j) 
+\end{aligned}$$
+我们根据公式对代码进行分析，上述对Oi的更新公式我们拆分为两个部分，第一部分是$$diag(ℓ_i)e^{m_i - m^{new}_i} O_i$$，第二部分是$$e^{\tilde{m}_{i,j} - m^{new}_i} P̃_{i,j} V_j$$：
+1. 第二部分：$$beta = e^{m̃_{i,j} - m^{new}_i}，numerators = P̃{i,j}$$，p = numerators * p_scale[:, None]对应公式中就为：$$e^{\tilde{m}_{i,j} - m^{new}_i} P̃_{i,j}$$，随后还需要乘以V矩阵的分块部分
+2. 第一部分：根据表格已知$$alpha = e^{m_i - m^{new}_i}$$，sigma = d_i / d_new * alpha，所以原先的结果acc与sigma相乘，就可以得到第一部分的结果。综上acc就是更新了当前子块的结果矩阵$$O_i$$
+p_scale = beta / d_new
+# 第二部分中的P_{i,j} × e^{m̃_{i,j} - m^{new}_i} / d_new
+p = numerators * p_scale[:, None]
+
+# 第一部分中的e^{m_i - m^{new}_i}
+sigma = d_i / d_new * alpha
+acc = acc * sigma[:, None]
+v = tl.load(v_ptrs + block_n_start_idx * v_seq_stride, mask=k_mask, other=0.0)
+p = p.to(q_ptr.dtype.element_ty)
+acc += tl.dot(p, v)
+vLLM 中的 Triton Attention 后端
+[图片]
+vLLM 中的 Triton Attention 实现
+class TritonAttentionImpl(AttentionImpl):
+    def forward(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: FlashAttentionMetadata,
+        output: Optional[torch.Tensor] = None,
+        output_scale: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        ...
+        self.unified_attention(...)
+   
+在 Triton Attention 后端中，计算方法进行执行其中传递的参数包括必须要的key, value, query矩阵值，还有之前经过分块保存的kv cache，以及Attention计算所必要的一些信息，比如如下。这些都已经被记录在attention_meta数据结构中，随后这些信息会被一同传递到unified_attention。
+1. q_start_loc：每个请求中当前请求 token 的起始位置（相对于请求的总序列）
+2. num_computed_tokens：每个请求中已被计算过的 token 数量（即已处理的历史 token 数），该参数用于确定 KV Cache 的读取边界，并辅助计算当前 Token 的注意力权重。
+3. num_reqs：当前批次中的请求数量
+4. block_table：请求到 KV Cache 显存块的映射表，记录每个请求的逻辑 block 到物理 block 的映射
+5. slot_mapping：每个 token 对应的物理 block ID 及其在 block 内偏移的映射关系，确保 Kernel 能够快速地将新生成的 Key/Value 存入正确的物理显存位置。
+暂时无法在飞书文档外展示此内容
+q_start_loc 的值：
+- q_start_loc[0] = 0：第一个请求永远从 0 开始。
+- q_start_loc[1] = 3：因为请求 0 长度是 3，所以请求 1 从索引 3 开始。
+- q_start_loc[2] = 5：因为前两个请求总长度是 $$3+2=5$$，所以请求 2 从索引 5 开始。
+- q_start_loc[3] = 9：通常最后会多存一个总长度，方便计算最后一个请求的范围（即 q_start_loc[i+1] - q_start_loc[i] 得到第 $$i$$ 个请求的长度）。
+block_table (块表)：
+定义：记录每个请求（Request）逻辑上的块，对应物理显存中哪一个真实的块 ID。例子：
+- Request A 长度为 7 个 Token。它需要 $$7 \div 4 = 1.75 \rightarrow$$ 2 个块。
+- Request B 长度为 3 个 Token。它需要 $$3 \div 4 = 0.75 \rightarrow$$ 1 个块。
+在显存池中，系统可能随机分配了物理块 ID 7, 12, 5，前两个块用于Request A。
+slot_mapping
+针对每一个 Token，直接计算出它的 KV 数据应该存放在物理显存池中的具体绝对索引位置，$$Slot\, Index = 物理块 ID \times block + 块内偏移$$
+
+FlashAttentionMetadata结构中字段的详情见第7课-vLLM 架构-总览及模型推理过程详解
+在处理大模型的变长序列（即不进行 Padding 的 Packed 格式）时，总的 $$Q$$ 分块数由 Token 总数（$$q.shape[0]$$） 决定。计算公式为：总分块数 = $$\lceil q.shape[0] / B_r \rceil$$。
+为了简化 Kernel 的启动配置，我们直接使用该值作为 Grid（网格）第一维 的启动规模。这意味着 $$Q$$ 在序列维度上的遍历是以隐式、并行的方式在不同的 GPU 计算单元上完成的，从而极大地提高了吞吐量。在 unified_attention 函数中，Kernel 的执行网格（Grid）被配置为二维结构：
+- 第一维 (Grid 0)：对应上述的 Query 分块并行，它涵盖了 Batch 维度和序列内 Token 维度的组合并行。
+- 第二维 (Grid 1)：对应 注意力头（Heads）维度 的并行。由于 Attention 机制中各个注意力头的计算逻辑相互独立，通过在 Head 维度上进行并行分发，可以最大化 SM（流式多处理器）的利用率。
+在unified_attention函数中，kernel被配置为二维block：第一维对应于上述的query分块并行，第二维则对应于kv_heads维度的并行。由于Attention机制中各个注意力头的计算相互独立，因此可以在kv_heads维度上进行并行处理，从而进一步提升计算效率。
+def unified_attention(...):
+    total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
+    
+    # if batch contains a prefill
+    if max_seqlen_q > 1 or total_num_q_blocks * num_kv_heads > 128:
+        kernel_unified_attention_2d[(total_num_q_blocks, num_kv_heads,)] 
+VLLM的Triton Attention后端其中之一实现kernel_unified_attention_2d，我们知道我们为kernel配置了ceil(seq_len / Br) × seq_num个block，也就是每个序列根据其长度被划分为多个大小为Br的块，总共对应seq_num个序列的并行处理。
+暂时无法在飞书文档外展示此内容
+
+@triton.jit
+def kernel_unified_attention_2d(...):
+    # 获取当前分块在全局 Q 范围内的 ID
+    q_block_global_idx = tl.program_id(0)
+    # 获取当前处理的注意力头 ID
+    kv_head_idx = tl.program_id(1)
+    # 正在处理的序列是哪个？
+    seq_idx = find_seq_idx(query_start_len_ptr, q_block_global_idx, num_seqs,
+                           BLOCK_Q, True)
+1. 根据全局索引定位序列：q_block_global_idx 代表了当前分块在整个 Batch（所有请求拼接后的长序列）中的顺序位置。由于不同请求的序列长度可能不同，我们通过 find_seq_idx 函数，结合累计序列长度信息（query_start_len_ptr），精准找到该分块所属的 seq_idx（请求编号）。
+  例如，如果全局索引 q_block_global_idx = 4，而前两个序列共包含 4 个分块，那么该索引就指向了第三个序列（seq_idx = 2）的起始部分。
+序列0: [block0, block1, block2]
+序列1: [block3, block4]  
+序列2: [block5, block6, block7, block8]
+2. 计算局部块索引：在确定了所属序列 seq_idx 后，我们需要进一步计算当前分块在该序列内部的相对位置。
+暂时无法在飞书文档外展示此内容
+@triton.jit
+def kernel_unified_attention_2d(...):
+    # 1. 计算当前序列的第一个分块在全局 Grid 0 中的起始索引
+    # 注意：这里的逻辑需与 Grid 启动时的分块策略保持一致
+    q_block_start_idx = tl.load(query_start_len_ptr + seq_idx) // BLOCK_Q
+    
+    # 2. 计算当前分块在所属序列内的相对索引（从 0 开始）
+    q_block_local_idx = q_block_global_idx - q_block_start_idx
+    
+    # 3. 获取当前请求序列在 Token 总数中的起始和结束位置
+    cur_batch_in_all_start_index = tl.load(query_start_len_ptr + seq_idx)
+    cur_batch_in_all_stop_index = tl.load(query_start_len_ptr + seq_idx + 1)
+    
+    # 4. 计算当前请求的实际序列长度
+    cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index
+    
+    # 5. 边界保护（Masking）：如果当前分块的起始位置已超出序列实际长度，则直接退出。
+    # 这是为了处理由于向上取整（Ceil Division）导致的边缘 Program 实例。
+    if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
+        return
+3. 为了确定当前处理的query block在序列中的具体位置，首先需要定位该序列的起始block索引。
+  - 通过计算 q_block_local_idx = q_block_global_idx - q_block_start_idx，可以得到当前block在所属序列内的局部索引。
+  - 举例来说，假设当前处理的全局block索引 q_block_global_idx = 4，且已知序列1的起始block索引为3，则当前正在处理的是序列1中的第2个block（局部索引 q_block_local_idx = 1）。
+  - 此外，还需要获取当前序列的查询长度信息。这可以通过查询 query_start_len 数组来确定：读取当前序列的起始位置和下一序列的起始位置，两者之差即为当前序列包含的token数量。
+  - 具体来说，cur_batch_query_len = cur_batch_in_all_stop_index - cur_batch_in_all_start_index 给出了当前序列的实际查询长度，为后续的边界检查和计算提供关键信息。
+4. 在确定了序列及其内部位置后，现在开始计算 Query 矩阵的精准内存偏移。Query 矩阵在内存中的维度通常为 [Total Tokens, Num Query Heads, Head Size]。因此，除了确定当前处理的分块外，还需要精确定位其在 Heads（头） 和 Dim（维度） 维度的起始和索引位置。
+暂时无法在飞书文档外展示此内容
+# 1. 生成块内局部偏移张量
+offs_m = tl.arange(0, BLOCK_M)
+offs_d = tl.arange(0, HEAD_SIZE_PADDED)
+
+# 2. 计算当前 Token 在序列内的位置
+# 注意：这里考虑了 GQA 情况，num_queries_per_kv 是 Query 头与 KV 头的比例
+query_pos = q_block_local_idx * BLOCK_Q + (offs_m // num_queries_per_kv)
+
+# 3. 计算全局内存偏移坐标
+# query_offset_0: 对应全局 Token 维度的索引
+query_offset_0 = cur_batch_in_all_start_index + query_pos
+# query_offset_1: 对应特定的 Query Head 索引（将 KV 组索引映射回具体的 Query 头）
+query_offset_1 = kv_head_idx * num_queries_per_kv + (offs_m % num_queries_per_kv)
+
+# 4. 利用步幅（Stride）计算最终的物理内存指针偏移
+# 采用广播机制将 1D 索引扩展为 2D 坐标映射
+query_offset = (query_offset_0[:, None] * query_stride_0 +
+                query_offset_1[:, None] * query_stride_1 + 
+                offs_d[None, :])
+
+# 5. 生成掩码（Mask）以确保访存安全
+# dim_mask: 用于屏蔽为了对齐而填充的额外维度（当 HEAD_SIZE 不是 2 的幂次时）
+dim_mask = tl.where(offs_d < HEAD_SIZE, 1, 0).to(tl.int1)
+# query_mask_0: 用于屏蔽超出当前请求实际长度的 Token
+query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
+# query_mask_1: 用于确保 Query Head 访问不越界
+query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
+为了确定当前需要加载的 $$Q$$ 分块在显存中的具体位置，我们首先需要定位该序列在全局 Token 序列中的起始偏移量。这个起始偏移量可以通过 cur_batch_in_all_start_index 获取，它代表了当前请求之前所有序列所占用的 Token 总数（即行索引的基地址）。
+在此基础上，为了获取特定序列中某个分块（由 q_block_local_idx 标识）的所有 Token 数据，我们采用的索引逻辑是：全局行索引 = 序列起始基址 + 块内局部偏移
+具体来说，索引过程分为两个维度：
+- 行维度（Token 轴）：通过 cur_batch_in_all_start_index + (q_block_local_idx * BLOCK_Q + 块内偏移) 定位到具体的 Token 行。
+- 列维度（Head & Dim 轴）：结合当前处理的注意力头索引 kv_head_idx 和头内部的维度索引 offs_d，利用矩阵的步幅（Stride）计算出最终的线性物理地址。
+query_offset_0 = cur_batch_in_all_start_index + query_pos
+对于q的其他维自然还有对num_head维度的索引，和dim维度的索引，最终讲这些索引按照多维的方式组织起来就是query_offset，另外还有它的mask防止在加载query矩阵时出现越界的情况。总的来说query的维度有这几个方面组成，block_idx表示当前对seq_len(num_tokens)维度上的分块索引query_offset_0，num_head维度上的索引query_offset_1，还有dim维度上的索引offs_d。
+5. 加载 Query 分块与定位物理块映射表：在完成索引计算后，我们利用 tl.load 将当前 Program 实例对应的 Query 分块从全局显存（HBM）加载到片上 SRAM 中。同时，为了后续能够从分页管理的 KV Cache 中读取对应的 Key 和 Value，我们需要计算当前序列在 block_table（块映射表） 中的起始偏移量。
+- dim_mask[None, :]: 处理特征维度 (Head Size) 的对齐
+- query_mask_0[:, None]: 处理 Token 序列维度的边界 (Sequence Length)
+- query_mask_1[:, None]: 处理注意力头维度的边界 (Num Heads)
+Q = tl.load(
+    query_ptr + query_offset,
+    mask=dim_mask[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
+    other=0.0,
+)
+block_table_offset = seq_idx * block_table_stride
+6. 初始化flashattention的最大值和归一化项目，也就是公式中的$$m_i$$和$$l_i$$
+M = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
+acc = tl.zeros([BLOCK_M, HEAD_SIZE_PADDED], dtype=tl.float32)
+7. 在正式计算注意力分数之前，我们需要根据当前分块的需求，动态加载对应的 Key 和 Value 矩阵分块（即公式中的 $$k_j$$ 和 $$v_j$$）。这些数据并非连续存储，而是按照 PagedAttention 机制，分布在由 块映射表（Block Table） 管理的非连续物理显存块中。
+# 开始遍历该序列对应的所有历史 KV 块
+for j in range(0, num_blocks):
+    # 1. 查表：根据序列偏移和循环索引 j，获取当前逻辑块对应的物理块 ID
+    physical_block_idx = tl.load(block_tables_ptr + block_table_offset + j)
+
+    # 2. 生成块内 Token 维度的偏移 (0 ~ BLOCK_SIZE-1)
+    offs_n = tl.arange(0, BLOCK_SIZE)
+
+    # 3. 计算物理显存中的 Value 块偏移
+    # 维度通常为 [物理块 ID, 块内 Token, 头索引, 特征维度]
+    v_offset = (physical_block_idx * stride_v_cache_0 +
+                kv_head_idx * stride_v_cache_2 +
+                offs_d[None, :] * stride_v_cache_3 +
+                offs_n[:, None] * stride_v_cache_1)
+
+    # 4. 计算物理显存中的 Key 块偏移
+    # 注意：K 的索引布局通常经过优化（如转置），以适配高效的向量化矩阵乘法
+    k_offset = (physical_block_idx * stride_k_cache_0 +
+                kv_head_idx * stride_k_cache_2 +
+                offs_d[:, None] * stride_k_cache_3 +
+                offs_n[None, :] * stride_k_cache_1)
+8. 计算局部注意力分数 $$S = Q_i K_j^T$$，利用片上 SRAM 中加载好的 $$Q$$和 $$K$$ 分块进行矩阵乘法。为了防止数值过大导致梯度失效，通常会在此步骤乘以缩放因子 scale（即 $$1/\sqrt{d_k}$$）。
+S = tl.zeros(shape=(BLOCK_M, BLOCK_SIZE), dtype=tl.float32)
+S += scale * tl.dot(Q, K)
+9. 更新局部最大值$$m_{ij} = rowmax(S_{ij})$$
+# 8. 计算局部注意力分数
+# S 的形状为 [BLOCK_M, BLOCK_SIZE]，存储当前分块的注意力得分
+S = tl.zeros(shape=(BLOCK_M, BLOCK_SIZE), dtype=tl.float32)
+# tl.dot 执行矩阵乘法 Q * K.T，scale 为缩放因子
+S += scale * tl.dot(Q, K)
+
+# 9. 更新运行中的行最大值 
+# M 是前 j-1 个块的运行最大值，tl.max(S, axis=1) 是当前第 j 个块的行最大值
+m_j = tl.maximum(M, tl.max(S, axis=1))
+
+# 特殊处理：防止负无穷导致后续计算异常，确保数值计算的鲁棒性
+m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+10. 计算指数化分值与局部累加和：为了实现数值稳定的 Softmax，我们首先计算指数化的分值（即 Softmax 的分子部分），并统计其局部累加和
+# 10. 计算当前块的指数化分值（未归一化概率）
+# 利用当前行最大值 m_j 进行平移，防止 exp(S) 发生数值溢出
+P = tl.exp(S - m_j[:, None])
+
+# 计算局部归一化因子（Softmax 分母的局部贡献）
+# 对每行指数化后的权重求和，得到当前 KV 块对应的局部累加值 l_j
+l_j = tl.sum(P, axis=1)
+11. 首先，计算缩放因子 alpha = tl.exp(M - m_j)，该因子用于调整之前累积结果的权重，确保数值稳定性。具体来说，由于每一轮循环都可能产生新的局部最大值$$m_j$$，我们需要将之前累积的中间结果“对齐”到新的数值基准上，以确保全局一致性。
+# 1. 计算重缩放因子 (Rescale Factor)
+# alpha = exp(旧最大值 - 新最大值)。由于新最大值 m_j >= 旧最大值 M，
+# 因此 alpha <= 1，这一步能有效防止计算过程中的数值溢出。
+alpha = tl.exp(M - m_j)
+
+# 2. 对齐旧的累加结果
+# 将之前步骤计算的未归一化加权和 acc 乘以 alpha，使其基准与当前块对齐
+acc = acc * alpha[:, None]
+
+# 3. 更新运行中的统计量
+# 更新累加的指数和 L：先缩放旧和，再加入当前块的贡献 l_j
+L = L * alpha + l_j
+# 更新运行最大值 M 为当前最新的最大值
+M = m_j
+12. 在完成所有 KV 块的遍历后，累加器 acc 中存储的是加权后的指数和。最后一步需要除以全局归一化因子 $$L$$（即所有分块指数和的总和），以得到最终的注意力输出。
+# 12. 最终归一化：将累加结果除以全局累加和，得到符合概率分布的加权平均值
+acc = acc / L[:, None]
+总的来说，这里的Attention计算过程是一个非常标准的FlashAttention，没特别的地方，要说特别就是注意力分数和块表相结合了。
+开启 triton 后端
+"env": {
+    // 可选：设置 CUDA_VISIBLE_DEVICES 控制 GPU 使用
+    // "CUDA_VISIBLE_DEVICES": "0,1",
+    // 开启triton后端
+    "VLLM_ATTENTION_BACKEND": "TRITON_ATTN_VLLM_V1",
+    // 开启 vLLM 调试日志
+    "VLLM_LOGGING_LEVEL": "DEBUG",
+    "VLLM_USE_TRITON_FLASH_ATTN": "True",
+    "PYTHONPATH": "${workspaceFolder}:${env:PYTHONPATH}"
+},

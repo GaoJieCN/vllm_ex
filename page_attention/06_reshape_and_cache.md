@@ -2,7 +2,9 @@
 
 > 这一章只聚焦一件事：**当模型 forward 算出新 token 的 K / V 后，怎么按 `slot_mapping` 把它们存到 paged KV cache 里。**
 >
-> 这个 kernel 在 `csrc/cache_kernels.cu`，是整个写路径上最关键的 GPU 函数。
+> `reshape_and_cache_kernel` 在 `csrc/cache_kernels.cu`，是整个写路径上最关键的 GPU 函数。
+>
+> 术语提醒：本章会同时出现 **CUDA 线程块（thread block）** 和 **KV block**（vLLM 的一页 KV cache）这两种"block"。本章凡是涉及 GPU 编程的"block"统一写成"CUDA 线程块"，凡是涉及 vLLM 存储页的"block"写成"KV block"，单字"block"不出现。
 
 ## 6.1 上下文：Python 调用
 
@@ -32,7 +34,7 @@
         )
 ```
 
-`ops.reshape_and_cache` 是 PyTorch 注册的 C++ op，实际背后调用的是 CUDA kernel。
+`ops.reshape_and_cache` 是 PyTorch 注册的 C++ op，实际背后调用的就是本章的 CUDA kernel `reshape_and_cache_kernel`。
 
 输入张量约定：
 
@@ -46,7 +48,7 @@
 
 ---
 
-## 6.2 launcher：每个 token 一个 block
+## 6.2 launcher：每个 token 一个 CUDA 线程块
 
 vLLM 把 grid 设计得非常直接：
 
@@ -55,11 +57,11 @@ dim3 grid(num_tokens);
 dim3 block(num_threads);   // 一般 = num_heads * h_block_count（见下）
 ```
 
-也就是 **一个 CUDA block 处理一个 token**，block 内的所有线程共同把这个 token 的 K/V 拷贝到对应物理槽位。
+也就是 **一个 CUDA 线程块（thread block）处理一个 token**，CUDA 线程块内的所有 CUDA 线程共同把这个 token 的 K/V 拷贝到对应物理槽位。
 
 ---
 
-## 6.3 kernel 主体（fp8 分支已剥离方便理解）
+## 6.3 `reshape_and_cache_kernel` 主体（fp8 分支已剥离方便理解）
 
 ```219:277:vllm/csrc/cache_kernels.cu
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
@@ -135,10 +137,10 @@ if (slot_idx < 0) {
 }
 ```
 
-每个 CUDA block 的 `blockIdx.x` 就是 token 编号。
+每个 CUDA 线程块的 `blockIdx.x` 就是 token 编号。
 `slot_idx` 可能是 -1（被 padding 出去的 token / sliding window 之外的 token），那就直接 return —— 这正是 `PAD_SLOT_ID` 的设计目的。
 
-### Step 2：把 slot 拆成 (block_id, block_offset)
+### Step 2：把 slot 拆成 (KV block id, KV block 内偏移)
 
 ```c
 const int64_t block_idx = slot_idx / block_size;
@@ -146,8 +148,8 @@ const int64_t block_offset = slot_idx % block_size;
 ```
 
 回忆"分页"的术语：
-- `block_idx` 是物理 block id（页号）；
-- `block_offset` 是页内偏移（0 ~ block_size-1）。
+- `block_idx` 是物理 KV block id（页号）；
+- `block_offset` 是 KV block 内偏移（0 ~ block_size-1）。
 
 ### Step 3：把 head_size 维拆成 (head_idx, h_block, x)
 
@@ -224,13 +226,13 @@ for (int i = 0; i < x; i++) {
 
 > ❓ 等等，V 这里写出去明明不连续，为什么 vLLM 不像 K 一样设计成"对齐 16 byte"？
 >
-> 原因：**写入是 一次性 prefill 的总量**，而 attention 计算是 **每个 decode step 都要做一次**。所以 vLLM 优化的重点是"读"——也就是 attention kernel 里读 V 的 access pattern。把 V 写得稍微不连续没关系，**反正每个 token 只会被写一次，但会被读无数次**。
+> 原因：**写入是 一次性 prefill 的总量**，而 attention 计算是 **每个 decode step 都要做一次**。所以 vLLM 优化的重点是"读"——也就是 `paged_attention_v1_kernel` / `paged_attention_v2_kernel`（或 FlashAttention）里读 V 的 access pattern。把 V 写得稍微不连续没关系，**反正每个 token 只会被写一次，但会被读无数次**。
 
 ---
 
 ## 6.4 还有一个 flash 版：`reshape_and_cache_flash_kernel`
 
-实际 v1 引擎主路径用的是这个版本（因为 KV cache 走 NHD 布局）：
+实际 vLLM v1 引擎主路径用的是 `reshape_and_cache_flash_kernel`（因为 KV cache 走 FlashAttention 的 NHD 布局）：
 
 ```279:316:vllm/csrc/cache_kernels.cu
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt>
@@ -288,4 +290,4 @@ key_cache.shape = [num_blocks, num_heads, head_size/x, block_size, x]
                        block_idx = slot / block_size,  block_offset = slot % block_size
 ```
 
-至此 KV cache 已经写好，下面就是「读」—— PagedAttention v1 / v2 kernel。
+至此 KV cache 已经写好，下面就是「读」—— `paged_attention_v1_kernel` / `paged_attention_v2_kernel`。

@@ -75,7 +75,9 @@ class BlockTable:
 
 这就完成了"在第 `row_idx` 个序列的页表后面追加几页"。
 
-> `use_hybrid_blocks` 的细节：当 KV manager 用 32-token block，但 attention kernel 只支持 16-token block 时，需要把每个 manager block 拆成 2 个 kernel block（id 翻倍 + 偏移）。这是 vLLM 对不同 backend 的兼容层。普通情况 `block_size == kernel_block_size`，可以忽略。
+> `use_hybrid_blocks` 的细节：当 KV manager 用 32-token KV block，但 attention kernel 只支持 16-token KV block 时，需要把每个 manager 端 KV block 拆成 2 个 kernel 端 KV block（id 翻倍 + 偏移）。这是 vLLM 对不同 backend 的兼容层。普通情况 `block_size == kernel_block_size`，可以忽略。
+>
+> ⚠️ 注意这一段里的"block"全部都是 **KV block**（vLLM 的 KV cache 分页单位），跟 CUDA 编程里的 thread block（CUDA 线程块）是完全不同的东西。后续涉及 GPU 编程的小节会显式区分。
 
 ---
 
@@ -87,7 +89,7 @@ class BlockTable:
 slot_mapping[i] = block_table[seq_of_i][i // block_size] * block_size + (i % block_size)
 ```
 
-这一步如果用 Python 算，每个 step 几千到几万个 token，每个都查一次表，开销很大。所以 vLLM 写了一个 **Triton kernel** 来在 GPU 上并行算：
+这一步如果用 Python 算，每个 step 几千到几万个 token，每个都查一次表，开销很大。所以 vLLM 写了一个 **Triton kernel `_compute_slot_mapping_kernel`** 来在 GPU 上并行算：
 
 ```141:165:vllm/vllm/v1/worker/block_table.py
     def compute_slot_mapping(
@@ -119,7 +121,7 @@ slot_mapping[i] = block_table[seq_of_i][i // block_size] * block_size + (i % blo
 - `block_table.gpu`：上面写好的页表；
 - 输出 `slot_mapping.gpu`。
 
-Triton kernel：
+`_compute_slot_mapping_kernel` 的 Triton 实现：
 
 ```318:373:vllm/vllm/v1/worker/block_table.py
 @triton.jit
@@ -172,19 +174,28 @@ def _compute_slot_mapping_kernel(
         tl.store(slot_mapping_ptr + offsets, slot_ids, mask=mask)
 ```
 
+> ⚠️ **撞名警告**：上面这个 Triton kernel 里同时出现了两个非常相像但完全不同的"block size"，看代码时务必分清：
+>
+> | 名字 | 来源 | 典型值 | 含义 |
+> |------|------|--------|------|
+> | `block_size`（小写，运行时参数） | vLLM | **16** | KV block 的容量，也就是一页装多少个 token 的 K/V |
+> | `BLOCK_SIZE`（大写，`tl.constexpr`） | Triton | **1024** | Triton 编译期的 tile 大小，也就是这个 kernel 一次向量化处理多少个 token |
+>
+> 这两个值毫无关系，只是 vLLM 的 KV 分页和 Triton 的 tile 配置都喜欢叫 "block size"。下文行文里我会按代码里的大小写严格区分。
+
 跳过 context-parallel（CP）相关那几行（多 GPU 切上下文用的，单卡时 `TOTAL_CP_WORLD_SIZE = 1`），剩下的逻辑完全就是上面那个公式：
 
-1. 每个 program（在 Triton 里是一个执行单元，类似 CUDA 的一个 block）负责一个 request；
+1. 每个 program（在 Triton 里是一个执行单元，类似 CUDA 的一个线程块 / thread block）负责一个 request；
 2. 这个 request 的 token 在 batch 中的下标范围是 `[start_idx, end_idx)`；
-3. 每次取 `BLOCK_SIZE` (这里 = 1024) 个 token 做向量化处理：
+3. 每次取 `BLOCK_SIZE`（Triton tile，这里 = 1024）个 token 做向量化处理：
    - `pos = positions[offsets]` → 这些 token 在自己序列中的逻辑位置；
-   - `block_indices = pos // block_size` → 在 page table 中的第几列；
-   - `block_numbers = block_table[req_idx, block_indices]` → 物理 block 编号；
-   - `local_block_offsets = pos % block_size` → 在物理 block 里的偏移；
+   - `block_indices = pos // block_size`（这里的 `block_size` 是 vLLM 的 KV 页大小 16，**不是** 上面 1024 的 Triton tile）→ 在 page table 中的第几列；
+   - `block_numbers = block_table[req_idx, block_indices]` → 物理 KV block 编号；
+   - `local_block_offsets = pos % block_size` → 在物理 KV block 里的偏移；
    - **`slot_ids = block_numbers * block_size + local_block_offsets`** ← 就是这个！
 4. 写到 `slot_mapping_ptr + offsets`。
 
-最后那个 `req_idx == tl.num_programs(0) - 1` 分支负责把没用到的 slot 填 `PAD_ID`，确保后续 kernel 看到的 `slot_mapping` 长度是固定的（`max_num_batched_tokens`）—— **这是为了 CUDA Graph 捕获时形状必须不变**。
+最后那个 `req_idx == tl.num_programs(0) - 1` 分支负责把没用到的 slot 填 `PAD_ID`，确保后续 GPU kernel（`reshape_and_cache_kernel` / `paged_attention_v1_kernel` / FlashAttention 等）看到的 `slot_mapping` 长度是固定的（`max_num_batched_tokens`）—— **这是为了 CUDA Graph 捕获时形状必须不变**。
 
 ---
 
@@ -245,15 +256,15 @@ class MultiGroupBlockTable:
 3. 对每个 ScheduledOutput.req:
        block_table.append_row(req.new_block_ids, row_idx)
 4. block_table.commit_block_table(num_reqs)            # CPU buffer → GPU buffer
-5. block_table.compute_slot_mapping(...)               # 启动 Triton kernel
+5. block_table.compute_slot_mapping(...)               # 启动 Triton kernel _compute_slot_mapping_kernel
 6. 模型 forward:
        for each attention layer:
            a. 算出 query / key / value
-           b. reshape_and_cache_flash(key, value, kv_cache, slot_mapping, ...)   ← 写入 KV cache
+           b. reshape_and_cache_flash(key, value, kv_cache, slot_mapping, ...)   ← 写入 KV cache（CUDA kernel reshape_and_cache_flash_kernel）
            c. flash_attn_varlen_func(q, k_cache, v_cache, ..., block_table=block_table_gpu)
-              # 或者老路径走 paged_attention_v1/v2 kernel
+              # 或者老路径走 paged_attention_v1_kernel / paged_attention_v2_kernel(+v2_reduce_kernel)
 ```
 
-到这里，我们的"页表"和"槽位映射"就准备好了，万事俱备，可以让 GPU kernel 真正去读写 KV cache 了。
+到这里，我们的"页表"和"槽位映射"就准备好了，万事俱备，可以让真正读写 KV cache 的那些 GPU kernel（`reshape_and_cache_kernel` 系列、`paged_attention_v1_kernel` / `paged_attention_v2_kernel` 或者 FlashAttention）跑起来了。
 
 下一章进入 CUDA：先看怎么写 KV cache（`reshape_and_cache_kernel`）。

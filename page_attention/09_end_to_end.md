@@ -103,7 +103,7 @@ row 3: [4, 0, 0, ...]
 - `query_start_loc = [0, 5, 12, 17, 24]`（4 条 prompt token 数累加）
 - `positions = [0,1,2,3,4, 0,1,2,3,4,5,6, 0,1,2,3,4, 0,1,2,3,4,5,6]`（每 token 在自己序列内的位置）
 
-`compute_slot_mapping_kernel` 算出 24 个 token 各自的 slot_id：
+`_compute_slot_mapping_kernel`（Triton kernel，见第 5 章）算出 24 个 token 各自的 slot_id：
 
 ```
 req_0 token 0..4   → slot 1*16+0..4   = 16, 17, 18, 19, 20
@@ -144,9 +144,9 @@ output = flash_attn_varlen_func(
 hidden_states = self.o_proj(output)
 ```
 
-第 2 步对应第 6 章的 `reshape_and_cache_kernel`：每个 token 一个 CUDA block，按 slot_id 写到 `key_cache / value_cache` 里。
+第 2 步对应第 6 章的 `reshape_and_cache_kernel`（这里实际跑的是 flash 变体 `reshape_and_cache_flash_kernel`）：**每个 token 一个 CUDA 线程块**（thread block，注意不是 KV block），按 slot_id 写到 `key_cache / value_cache` 里。
 
-第 3 步用了 FlashAttention 的 paged 接口（不是我们的 paged_attention_v1/v2 kernel）。但思想完全等价：传入 `block_table` 和 `seqused_k`，FA 内部按页找 K/V，做 attention。
+第 3 步用了 FlashAttention 的 paged 接口（不是 `paged_attention_v1_kernel` / `paged_attention_v2_kernel`）。但思想完全等价：传入 `block_table` 和 `seqused_k`，FA 内部按 KV block 找 K/V，做 attention。
 
 > 这次是 prefill：对每条序列，**所有 token 同时作为 query 出现**，FA 会用 `causal=True` 让 token i 只看到 token 0..i，输出对每个 token 都是 head_size 维向量。
 
@@ -212,7 +212,7 @@ block_table 更新：`[1, 12345]`。
 
 `slot_mapping` 这次给 req_0 算的就是 `12345 * 16 + 0`。
 
-之后所有 attention 涉及 req_0 时，FA / paged kernel 看到 `block_table[req_0_row] = [1, 12345, 0, 0, ...]`，按页查找 → 完全无感知 token 17 跑到了哪个物理位置。
+之后所有 attention 涉及 req_0 时，FlashAttention kernel / `paged_attention_v1_kernel` / `paged_attention_v2_kernel` 看到 `block_table[req_0_row] = [1, 12345, 0, 0, ...]`，按 KV block 查找 → 完全无感知 token 17 跑到了哪个物理位置。
 
 ---
 
@@ -245,11 +245,11 @@ LLM.generate
 │                                              │
 │ Worker forward()                             │
 │   ├─ block_table.append_row + commit         │
-│   ├─ block_table.compute_slot_mapping        │←  Triton kernel
+│   ├─ block_table.compute_slot_mapping        │←  Triton kernel _compute_slot_mapping_kernel
 │   ├─ for layer in model:                     │
 │   │     ├─ qkv_proj                          │
-│   │     ├─ reshape_and_cache_flash           │←  CUDA kernel (第6章)
-│   │     └─ flash_attn_varlen_func / paged_v1│←  CUDA kernel (第7,8章)
+│   │     ├─ reshape_and_cache_flash           │←  CUDA kernel reshape_and_cache_flash_kernel (第6章)
+│   │     └─ flash_attn_varlen_func / paged_v1│←  FlashAttention kernel 或 paged_attention_v1/v2_kernel (第7,8章)
 │   └─ sample tokens                           │
 │                                              │
 │ KVCacheManager.free(req)                     │←  请求结束
@@ -260,19 +260,19 @@ LLM.generate
 
 ## 你现在应该清楚的事
 
-1. **PagedAttention 不是一个 kernel**，而是一整套"分页管理 + 索引读取"的体系，从 Python 层调度到 CUDA kernel 都贯穿。
+1. **PagedAttention 不是一个 kernel**，而是一整套"分页管理 + 索引读取"的体系，从 Python 层调度到 GPU 上的 CUDA / Triton kernel 都贯穿。
 
 2. **block_table 是 Python 端 KVCacheBlock 列表的镜像**，最终在 GPU 上是一个二维 int32 张量。
 
-3. **slot_mapping 是 prefill / decode 写入 KV cache 必经的"逻辑→物理"翻译**，用 Triton kernel 在 GPU 上批量算。
+3. **slot_mapping 是 prefill / decode 写入 KV cache 必经的"逻辑→物理"翻译**，用 Triton kernel `_compute_slot_mapping_kernel` 在 GPU 上批量算。
 
-4. **reshape_and_cache_kernel 把 K、V 散播到 block pool**，因为 K cache 有 `head_size/x, x` 拆分，写入指针计算稍显复杂；V 直接按行写。
+4. **`reshape_and_cache_kernel` 把 K、V 散播到 KV block pool**，因为 K cache 有 `head_size/x, x` 拆分，写入指针计算稍显复杂；V 直接按行写。
 
-5. **paged_attention v1**：单 kernel + shared memory 装下整个序列的 logits，简单但长序列内存压力大。
+5. **`paged_attention_v1_kernel`**：单 CUDA kernel 调用 + shared memory 装下整个序列的 logits，简单但长序列内存压力大。
 
-6. **paged_attention v2**：把序列切 partition，每个 partition 内部做局部 softmax 写到 tmp_out，第二个 reduce kernel 用 max-trick 把所有 partition 合成最终输出（数学上等价 FlashAttention 在线 softmax）。
+6. **`paged_attention_v2_kernel` + `paged_attention_v2_reduce_kernel`**：把序列切 partition，每个 partition 内部做局部 softmax 写到 tmp_out，再由 `paged_attention_v2_reduce_kernel` 用 max-trick 把所有 partition 合成最终输出（数学上等价 FlashAttention 在线 softmax）。
 
-7. **prefix caching 不需要 kernel 改一行**：完全在 BlockPool 的 hash 表 + ref_cnt 上完成，是分页自然涌现的能力。
+7. **prefix caching 不需要任何 GPU kernel 改一行**：完全在 BlockPool 的 hash 表 + ref_cnt 上完成，是分页自然涌现的能力。
 
 至此，对 vLLM PagedAttention 的源码级理解就完整了。希望本系列对你有帮助 :)
 

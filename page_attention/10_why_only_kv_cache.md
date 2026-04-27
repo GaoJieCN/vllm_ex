@@ -88,7 +88,7 @@ decode step 2：    q_6  ←  cache 中读取 [k_0..k_5, v_0..v_5]
 
 ## 10.3 Encoder-Decoder（T5/BART/Whisper）：两种 attention 各看一遍
 
-encoder-decoder 模型每一层 decoder block 通常长这样：
+encoder-decoder 模型每一层 decoder layer（即"transformer block"，注意这里的 "block" 是模型结构上的"层"，跟前面章节里 vLLM 的 KV block / CUDA 线程块都不是一回事）通常长这样：
 
 ```
 input ──► self-attn (causal) ──► cross-attn ──► FFN ──► output

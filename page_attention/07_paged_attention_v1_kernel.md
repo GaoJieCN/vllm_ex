@@ -3,10 +3,12 @@
 > 本章硬核含量最高。我们把 `csrc/attention/attention_kernels.cuh` 里那个 ~500 行的 `paged_attention_kernel` 模板从头到尾讲清楚（v1 版，也就是不带 partition 的那条路径）。
 >
 > 为了不被代码淹没，**先建立心智模型，再看代码**。
+>
+> 术语提醒：本章会高频出现 **CUDA 线程块（thread block）** 和 **KV block** 这两种"block"。下文 GPU 编程概念统一写"CUDA 线程块"或"thread block"，vLLM 存储页统一写"KV block"，单字"block"不出现。
 
-## 7.1 心智模型：一个 thread block 干嘛
+## 7.1 心智模型：一个 CUDA 线程块（thread block）干嘛
 
-PagedAttention v1 的 grid 配置：
+`paged_attention_v1_kernel` 的 grid 配置：
 
 ```86:87:vllm/csrc/attention/paged_attention_v1.cu
   dim3 grid(num_heads, num_seqs, 1);
@@ -15,60 +17,60 @@ PagedAttention v1 的 grid 配置：
 
 - **x 维 `num_heads`**：每个 head 互相独立；
 - **y 维 `num_seqs`**：每条序列互相独立（这里 num_seqs 是这一步要做 attention 的"子序列"个数，decode 时 = batch 中 decode 的请求数）；
-- **z 维 = 1**（v2 才大于 1）；
-- **block 内 NUM_THREADS = 128**（默认）→ 4 个 warp。
+- **z 维 = 1**（`paged_attention_v2_kernel` 才大于 1）；
+- **每个 CUDA 线程块 NUM_THREADS = 128**（默认）→ 4 个 warp。
 
-所以每个 CUDA block 对应到任务上是：
+所以每个 CUDA 线程块对应到任务上是：
 
 > "**给定一个 `(seq, head)` 对，对该序列的所有 KV block 做一次完整的 attention：先算 logits（QK），再算 softmax，再算 output（softmax · V）。**"
 
-这一坨工作要在一个 thread block 内完成，所以核心问题是 **如何让这 128 个线程协作处理一个序列的所有 KV block**。
+这一坨工作要在一个 CUDA 线程块内完成，所以核心问题是 **如何让这 128 个 CUDA 线程协作处理一个序列的所有 KV block**。
 
-线程组织如下（`BLOCK_SIZE=16`、`HEAD_SIZE=128` 为例）：
+线程组织如下（KV `BLOCK_SIZE=16`、`HEAD_SIZE=128` 为例；下表里的 `BLOCK_SIZE` 是 `paged_attention_v1_kernel` 的模板参数，等于 KV 页大小，**不是** 第 5 章 Triton kernel 里那个 1024 的 tile size）：
 
 | 概念 | 大小（默认） | 含义 |
 |------|------|------|
-| `THREAD_GROUP_SIZE` | `max(WARP_SIZE / BLOCK_SIZE, 1) = 2` | 处理一个 token 的 K/Q 点积时一组协作的线程数 |
-| `NUM_THREAD_GROUPS` | `NUM_THREADS / THREAD_GROUP_SIZE = 64` | 一个 block 里有多少个 thread group |
+| `THREAD_GROUP_SIZE` | `max(WARP_SIZE / BLOCK_SIZE, 1) = 2` | 处理一个 token 的 K/Q 点积时一组协作的 CUDA 线程数 |
+| `NUM_THREAD_GROUPS` | `NUM_THREADS / THREAD_GROUP_SIZE = 64` | 一个 CUDA 线程块里有多少个 thread group |
 | `NUM_TOKENS_PER_THREAD_GROUP` | `ceil(BLOCK_SIZE / WARP_SIZE) = 1` | 一个 thread group 一次处理几个 token |
 | `NUM_WARPS` | `NUM_THREADS / WARP_SIZE = 4` | 4 个 warp |
-| `VEC_SIZE` | `max(16 / (THREAD_GROUP_SIZE * sizeof(T)), 1)` | 一个线程一次取多少个元素（fp16 + group=2 → 4） |
-| `NUM_VECS_PER_THREAD` | `(HEAD_SIZE / THREAD_GROUP_SIZE) / VEC_SIZE` | 一个线程要拿几"组"vec 来覆盖整个 head_size |
+| `VEC_SIZE` | `max(16 / (THREAD_GROUP_SIZE * sizeof(T)), 1)` | 一个 CUDA 线程一次取多少个元素（fp16 + group=2 → 4） |
+| `NUM_VECS_PER_THREAD` | `(HEAD_SIZE / THREAD_GROUP_SIZE) / VEC_SIZE` | 一个 CUDA 线程要拿几"组"vec 来覆盖整个 head_size |
 
 **简单理解**：
-- `Q` 向量长 `head_size`，被 `THREAD_GROUP_SIZE` 个线程平分；
-- 每个线程拿 `NUM_VECS_PER_THREAD` 个 vec，每 vec `VEC_SIZE` 个元素；
+- `Q` 向量长 `head_size`，被 `THREAD_GROUP_SIZE` 个 CUDA 线程平分；
+- 每个 CUDA 线程拿 `NUM_VECS_PER_THREAD` 个 vec，每 vec `VEC_SIZE` 个元素；
 - 同一个 thread group 一起 dot 出一个 token 的 `qk`；
 - 一个 warp 包含多个 thread group，并行算多个 token 的 qk；
-- 4 个 warp 在 block 之间分摊整个序列的 KV block。
+- 4 个 warp 在一个 CUDA 线程块内分摊整个序列的 KV block。
 
 ---
 
 ## 7.2 工作流程总览（伪代码）
 
 ```python
-# 一个 thread block，对应一个 (seq_idx, head_idx)
+# 一个 CUDA 线程块，对应一个 (seq_idx, head_idx)
 warp_idx, lane = ...
 thread_group_idx, thread_group_offset = ...
 
-# Phase 1: 每线程把自己负责的 q 段加载到 shared memory 的 q_vecs
+# Phase 1: 每个 CUDA 线程把自己负责的 q 段加载到 shared memory 的 q_vecs
 load q_vecs from q to shared mem
 
 # Phase 2: 遍历这条序列的所有 KV block
 qk_max = -INF
-for block_idx in range(num_seq_blocks):
-    if block_idx % NUM_WARPS != warp_idx:
-        continue                      # warp 之间分配 block
-    physical_block_id = block_table[block_idx]
+for kv_block_idx in range(num_seq_blocks):
+    if kv_block_idx % NUM_WARPS != warp_idx:
+        continue                      # warp 之间分配 KV block
+    physical_kv_block_id = block_table[kv_block_idx]
 
-    for token in tokens_in(block):    # thread group 协作
-        load k_vecs from key_cache[physical_block_id, ..., token, ...]
+    for token in tokens_in(KV block):    # thread group 协作
+        load k_vecs from key_cache[physical_kv_block_id, ..., token, ...]
         qk = q . k * scale            # 点积，组内 reduce
         if thread_group_offset == 0:
             logits[token_idx] = qk    # 写到 shared memory
             update qk_max
 
-# Phase 3: thread block 内 reduce 算出 qk_max
+# Phase 3: CUDA 线程块内 reduce 算出 qk_max
 __syncthreads()
 qk_max = block_reduce_max(qk_max)
 
@@ -81,11 +83,11 @@ for token_idx in tokens:
 
 # Phase 5: 再次遍历 KV block，但这次取的是 V，做 sum(softmax * V)
 accs[NUM_ROWS_PER_THREAD] = 0
-for block_idx in range(num_seq_blocks):
-    if block_idx % NUM_WARPS != warp_idx:
+for kv_block_idx in range(num_seq_blocks):
+    if kv_block_idx % NUM_WARPS != warp_idx:
         continue
-    physical_block_id = block_table[block_idx]
-    load v_vec from value_cache[physical_block_id, ..., token, ...]
+    physical_kv_block_id = block_table[kv_block_idx]
+    load v_vec from value_cache[physical_kv_block_id, ..., token, ...]
     accs += logits_vec * v_vec       # warp 内 reduce 一部分
 
 # Phase 6: 跨 warp reduce 把每个 head_size 维的累加值合并起来
@@ -195,20 +197,20 @@ write to global memory
   }
 ```
 
-**逐项分析**：
+**逐项分析**（注意：下面源码里的 `block_idx` 都是 KV block 在序列里的逻辑编号；`BLOCK_SIZE` 都是 KV 页大小）：
 
-1. **`logits` 在 shared memory**：长度等于 `padded_max_seq_len`（向上对齐到 BLOCK_SIZE 的倍数），每个 token 一个 fp32 值。这是软提示：v1 的"shared mem 装得下整个序列的 logits"是它仅适用于中等序列长度的根本原因。
+1. **`logits` 在 shared memory**：长度等于 `padded_max_seq_len`（向上对齐到 KV `BLOCK_SIZE` 的倍数），每个 token 一个 fp32 值。这是软提示：`paged_attention_v1_kernel` 的"shared mem 装得下整个序列的 logits"是它仅适用于中等序列长度的根本原因。
 
-2. **block 在 warp 间分配**：`for (block_idx = start_block_idx + warp_idx; ...; block_idx += NUM_WARPS)` —— 4 个 warp 各处理 `block_idx % 4 == warp_id` 的 block。这样**每个 warp 都在干活，没人闲着**。
+2. **KV block 在 warp 间分配**：`for (block_idx = start_block_idx + warp_idx; ...; block_idx += NUM_WARPS)` —— 4 个 warp 各处理 `block_idx % 4 == warp_id` 的 KV block。这样**每个 warp 都在干活，没人闲着**。
 
-3. **`physical_block_number = block_table[block_idx]`**：这就是**关键的"页表查询"**，把逻辑 block 编号翻译成物理 block 编号。
+3. **`physical_block_number = block_table[block_idx]`**：这就是**关键的"页表查询"**，把逻辑 KV block 编号翻译成物理 KV block 编号。
 
-4. **`physical_block_offset = (thread_group_idx + i * WARP_SIZE) % BLOCK_SIZE`**：哪个 thread group 处理哪个 token？是按 `thread_group_idx` 平均分配。`NUM_TOKENS_PER_THREAD_GROUP=1` 时（默认）每个 group 处理一个 token。
+4. **`physical_block_offset = (thread_group_idx + i * WARP_SIZE) % BLOCK_SIZE`**（这里 `BLOCK_SIZE` 是 KV 页大小，例 16）：哪个 thread group 处理哪个 token？是按 `thread_group_idx` 平均分配。`NUM_TOKENS_PER_THREAD_GROUP=1` 时（默认）每个 group 处理一个 token。
 
 5. **取 K vec 的指针计算**：见第 3 章。`offset1` 是 chunk index，`offset2` 是 chunk 内偏移。地址 = `k_cache[physical_block_number, kv_head_idx, offset1, physical_block_offset, offset2]`。这步因为 K cache 的特殊布局，所有 thread group 同时访存的位置是合并的（coalesced）。
 
 6. **`Qk_dot`** 是个 helper，内部做：
-   - 每个线程算 `q_vecs[thread_group_offset][j] · k_vecs[j]` 的 partial sum；
+   - 每个 CUDA 线程算 `q_vecs[thread_group_offset][j] · k_vecs[j]` 的 partial sum；
    - 然后用 `__shfl_xor_sync` 在 thread group 内 reduce（因为 group 是 warp 的子集，shfl 完美工作）；
    - 返回完整的 `q · k` 标量。
 
@@ -216,13 +218,13 @@ write to global memory
 
 8. **ALiBi bias**：可选位置编码偏置。
 
-9. **mask**：`token_idx >= seq_len` 时这个槽位是 padding 的（因为 KV cache 是按 block 对齐的，最后一个 block 可能只用了前几个槽位），写 0 防止后面 softmax 被污染。
+9. **mask**：`token_idx >= seq_len` 时这个槽位是 padding 的（因为 KV cache 是按 KV block 对齐的，最后一个 KV block 可能只用了前几个槽位），写 0 防止后面 softmax 被污染。
 
 10. **`thread_group_offset == 0` 才写**：因为只有 group 内 lane 0 收到了完整的点积结果。
 
 ---
 
-## 7.5 Phase 3：求 qk_max（block 级 reduce）
+## 7.5 Phase 3：求 qk_max（CUDA 线程块级 reduce）
 
 ```304:325:vllm/csrc/attention/attention_kernels.cuh
   // Perform reduction across the threads in the same warp to get the
@@ -253,9 +255,9 @@ write to global memory
 1. **warp 内**：从 `WARP_SIZE/2` 到 `THREAD_GROUP_SIZE` 步进做 `__shfl_xor`，因为 group 内已经在 Phase 2 reduce 过了，所以从 `THREAD_GROUP_SIZE` 之上开始才有意义；
 2. **每个 warp 的 lane 0** 把结果写 `red_smem[warp_idx]`；
 3. **`__syncthreads()`** 后把所有 warp 的结果让一个 warp 加载（lane 0..NUM_WARPS-1），warp 内再 reduce 一次；
-4. **`__shfl_sync(0)` 广播给 block 内所有线程**。
+4. **`__shfl_sync(0)` 广播给 CUDA 线程块内所有 CUDA 线程**。
 
-最终所有线程都拿到了整个序列在该 head 上的 `qk_max`。
+最终所有 CUDA 线程都拿到了整个序列在该 head 上的 `qk_max`。
 
 ---
 
@@ -279,7 +281,7 @@ write to global memory
   __syncthreads();
 ```
 
-每个线程负责 `[thread_idx, thread_idx + NUM_THREADS, ...]` 的 stride 切片，串行做 `exp(logit - max)`、累加。然后 `block_sum` 做 block 级 reduce 得到 `exp_sum`。最后再 stride 一遍做 `logits[i] *= inv_sum`。
+每个 CUDA 线程负责 `[thread_idx, thread_idx + NUM_THREADS, ...]` 的 stride 切片，串行做 `exp(logit - max)`、累加。然后 `block_sum` 做 CUDA 线程块级 reduce 得到 `exp_sum`。最后再 stride 一遍做 `logits[i] *= inv_sum`。
 
 > 这里 `qk_max` 减法是 numerical stability 的标准做法：
 > $\mathrm{softmax}(x_i) = \frac{e^{x_i}}{\sum_j e^{x_j}} = \frac{e^{x_i - m}}{\sum_j e^{x_j - m}}$，其中 $m = \max_j x_j$，避免 `exp` 溢出。
@@ -351,12 +353,12 @@ write to global memory
   }
 ```
 
-这段比较密集，要点：
+这段比较密集，要点（注意 `BLOCK_SIZE` / `block_size` 是 KV 页大小 = 16）：
 
-- **`V_VEC_SIZE = min(16/sizeof(T), BLOCK_SIZE)`**：fp16 + block_size=16 → V_VEC_SIZE=8。
-- **`NUM_V_VECS_PER_ROW = BLOCK_SIZE / V_VEC_SIZE`**：一行（一个 head_size 维度）有 `block_size` 个元素，按 `V_VEC_SIZE` 切就是 `block_size / V_VEC_SIZE` 个 vec。例 = 16/8 = 2。
+- **`V_VEC_SIZE = min(16/sizeof(T), BLOCK_SIZE)`**：fp16 + KV `block_size=16` → V_VEC_SIZE=8。
+- **`NUM_V_VECS_PER_ROW = BLOCK_SIZE / V_VEC_SIZE`**：一行（一个 head_size 维度）有 KV `block_size` 个元素，按 `V_VEC_SIZE` 切就是 `block_size / V_VEC_SIZE` 个 vec。例 = 16/8 = 2。
 - **`NUM_ROWS_PER_ITER = WARP_SIZE / NUM_V_VECS_PER_ROW`**：warp 内 32 个 lane 怎么分？— 每 `NUM_V_VECS_PER_ROW` 个 lane 处理一行（不同列），剩下的 lane 处理别的行。例：32/2=16 → 32 个 lane 同时处理 16 个 head_size 行。
-- **`NUM_ROWS_PER_THREAD = ceil(HEAD_SIZE / NUM_ROWS_PER_ITER)`**：head_size=128, NUM_ROWS_PER_ITER=16 → 每个线程要处理 8 行。
+- **`NUM_ROWS_PER_THREAD = ceil(HEAD_SIZE / NUM_ROWS_PER_ITER)`**：head_size=128, NUM_ROWS_PER_ITER=16 → 每个 CUDA 线程要处理 8 行。
 
 形象点：
 
@@ -374,11 +376,11 @@ head_size  ┌─ row 0 ─┐ ← lane 0&1 处理
 每次循环：
 
 1. **取 `logits_vec`**：`logits[token_idx - start_token_idx]` 起 `V_VEC_SIZE` 个 softmax 值；
-2. **取 `v_vec`**：`v_cache[physical_block, kv_head, row_idx, physical_block_offset:+V_VEC_SIZE]`；
+2. **取 `v_vec`**：`v_cache[physical_kv_block, kv_head, row_idx, physical_block_offset:+V_VEC_SIZE]`；
 3. **`dot(logits_vec, v_vec)`**：把 `V_VEC_SIZE` 个 logits 与同一行的 V 元素相乘求和，累加到 `accs[i]`；
-4. **last block 处理 mask**：因为最后一个 block 可能没填满，里面可能有 NaN/未初始化值，逐元素手动清零（参考 [#641](https://github.com/vllm-project/vllm/issues/641)）。
+4. **last KV block 处理 mask**：因为最后一个 KV block 可能没填满，里面可能有 NaN/未初始化值，逐元素手动清零（参考 [#641](https://github.com/vllm-project/vllm/issues/641)）。
 
-每个线程的 `accs[i]` 最终就是 **它负责的那一行 head_size 的 partial sum**（partial 是因为同一行被 NUM_V_VECS_PER_ROW 个 lane 分摊了 block_size 列）。
+每个 CUDA 线程的 `accs[i]` 最终就是 **它负责的那一行 head_size 的 partial sum**（partial 是因为同一行被 NUM_V_VECS_PER_ROW 个 lane 分摊了 KV `block_size` 列）。
 
 ---
 
@@ -475,7 +477,7 @@ warp 0  ← 持有最终结果
 
 只让 warp 0 写出，把 fp32 的 `accs[i]` 转回原 dtype（`from_float`）。
 
-v1 中 `partition_idx = 0`、`max_num_partitions = 1`，所以 `out_ptr` 偏移 = `seq * num_heads * head_size + head * head_size`，正是 `output[seq, head, :]`。
+在 `paged_attention_v1_kernel` 里 `partition_idx = 0`、`max_num_partitions = 1`，所以 `out_ptr` 偏移 = `seq * num_heads * head_size + head * head_size`，正是 `output[seq, head, :]`。
 
 ---
 
@@ -499,21 +501,21 @@ v1 中 `partition_idx = 0`、`max_num_partitions = 1`，所以 `out_ptr` 偏移 
 
 - **`shared_mem_size`** 取 `logits` 和"warp 间 reduce 用的 out_smem"两者的 max（它们复用同一段共享内存，靠 Phase 4 末尾的 `__syncthreads()` 切换）；
 - 这段 shared mem 是 **dynamic shared memory**（用 `extern __shared__ char shared_mem[];` 声明，启动时 `<<<grid, block, shared_mem_size, stream>>>`）；
-- 每个 H100/A100 SM 大概有 ~228KB shared memory，给一个 block 分太多会限制并发数。所以当 `max_seq_len` 大到一定程度 `logits_size` 装不下，就必须切换到 v2。
+- 每个 H100/A100 SM 大概有 ~228KB shared memory，给一个 CUDA 线程块分太多会限制并发数。所以当 `max_seq_len` 大到一定程度 `logits_size` 装不下，就必须切换到 `paged_attention_v2_kernel`。
 
 ---
 
-## 7.10 总结：v1 的优势与局限
+## 7.10 总结：`paged_attention_v1_kernel` 的优势与局限
 
 ✅ **优势**
 
-- 一次 kernel 搞定整套 attention，启动开销小；
+- 一次 `paged_attention_v1_kernel` 调用就搞定整套 attention，启动开销小；
 - 在 shared memory 里完整做 softmax，数值稳定，简单；
-- `block_size=16` + `head_size=128` 这种主流配置非常好优化。
+- KV `block_size=16` + `head_size=128` 这种主流配置非常好优化。
 
 ❌ **局限**
 
-- **shared memory 大小线性正比于 seq_len**：`logits_size = seq_len * 4`，比如 32K seq → 128KB shared mem，**单 block 装不下**；
-- **每个 (seq, head) 只用一个 thread block**：当 batch 小、head 也少时，GPU 上的 SM 闲置严重；长序列又没法靠并行 partition 来吃满。
+- **shared memory 大小线性正比于 seq_len**：`logits_size = seq_len * 4`，比如 32K seq → 128KB shared mem，**单 CUDA 线程块装不下**；
+- **每个 (seq, head) 只用一个 CUDA 线程块**：当 batch 小、head 也少时，GPU 上的 SM 闲置严重；长序列又没法靠并行 partition 来吃满。
 
-下一章来看 v2 是怎么用 partition + 在线归约解决这两个问题的。
+下一章来看 `paged_attention_v2_kernel` 是怎么用 partition + 在线归约解决这两个问题的。

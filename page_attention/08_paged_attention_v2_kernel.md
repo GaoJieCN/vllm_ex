@@ -1,16 +1,18 @@
 # 第 8 章：PagedAttention v2 Kernel —— 长序列优化
 
-> v2 在 v1 的基础上引入 **序列方向的 partition + 双 kernel 在线归约**，本质就是 FlashAttention 那套"把 softmax 拆成块算"的思路落到 paged attention 上。
+> `paged_attention_v2_kernel` 在 `paged_attention_v1_kernel` 的基础上引入 **序列方向的 partition + 双 CUDA kernel 在线归约**（计算 kernel `paged_attention_v2_kernel` + 归约 kernel `paged_attention_v2_reduce_kernel`），本质就是 FlashAttention 那套"把 softmax 拆成块算"的思路落到 paged attention 上。
+>
+> 术语提醒（沿用第 7 章约定）：本章里 **CUDA 线程块（thread block）** 和 **KV block** 是两种不同的 "block"，下文严格区分；单说"v1"/"v2"指的是 `paged_attention_v1_kernel`/`paged_attention_v2_kernel`。
 
 ## 8.1 v1 vs v2 一眼对比
 
-| | v1 | v2 |
+| | `paged_attention_v1_kernel` | `paged_attention_v2_kernel` |
 |---|---|---|
 | Grid | `(num_heads, num_seqs, 1)` | `(num_heads, num_seqs, max_num_partitions)` |
-| Kernel 数 | 1 | 2（计算 + reduce） |
+| 涉及的 CUDA kernel 数 | 1（自身） | 2（`paged_attention_v2_kernel` 计算 + `paged_attention_v2_reduce_kernel` 归约） |
 | shared mem 大小 | 与 seq_len 成正比 | 与 PARTITION_SIZE 成正比（默认 512） |
 | 长序列友好度 | 差 | 好 |
-| 输出 | 直接 `[num_seqs, num_heads, head_size]` | 中间 `tmp_out`、`exp_sums`、`max_logits`，最后 reduce 合成 |
+| 输出 | 直接 `[num_seqs, num_heads, head_size]` | 中间 `tmp_out`、`exp_sums`、`max_logits`，最后由 `paged_attention_v2_reduce_kernel` 合成 |
 
 `PARTITION_SIZE = 512` 这个常量写死在 launcher：
 
@@ -25,7 +27,7 @@ void paged_attention_v2_launcher(
 
 ---
 
-## 8.2 v2 的"计算 kernel"：复用 v1 大部分代码
+## 8.2 计算 kernel `paged_attention_v2_kernel`：复用 v1 大部分代码
 
 `paged_attention_v2_kernel` 直接 `paged_attention_kernel<..., PARTITION_SIZE>(...)`，传入 `PARTITION_SIZE > 0`：
 
@@ -52,9 +54,9 @@ __global__ void paged_attention_v2_kernel(
 }
 ```
 
-里面所有的 if 判断都靠模板参数 `PARTITION_SIZE` 来 specialize。我们对照 v1 看一下 v2 模式下 `paged_attention_kernel` 的关键差异。
+里面所有的 if 判断都靠模板参数 `PARTITION_SIZE` 来 specialize。我们对照 `paged_attention_v1_kernel` 看一下 v2 模式下 `paged_attention_kernel` 的关键差异。
 
-### 8.2.1 起止 block 范围
+### 8.2.1 起止 KV block 范围
 
 ```108:131:vllm/csrc/attention/attention_kernels.cuh
   const int seq_idx = blockIdx.y;
@@ -85,9 +87,9 @@ __global__ void paged_attention_v2_kernel(
   const int num_tokens = end_token_idx - start_token_idx;
 ```
 
-关键就这一段：每个 thread block 不再处理 *整个序列*，只处理 **partition `partition_idx`** 内部的 KV block。
+关键就这一段：每个 CUDA 线程块不再处理 *整个序列*，只处理 **partition `partition_idx`** 内部的那些 KV block。
 
-`num_blocks_per_partition = PARTITION_SIZE / BLOCK_SIZE = 512 / 16 = 32`。所以每个 thread block 最多算 32 个 block 的 attention。
+`num_blocks_per_partition = PARTITION_SIZE / BLOCK_SIZE = 512 / 16 = 32`（这里 `BLOCK_SIZE` 是 KV 页大小）。所以每个 CUDA 线程块最多算 32 个 KV block 的 attention。
 
 ### 8.2.2 partition 越界直接 return
 
@@ -95,14 +97,14 @@ __global__ void paged_attention_v2_kernel(
 
 ### 8.2.3 把局部 max/exp_sum 写到 global memory
 
-在 v1 里 softmax 是 block 内一次性算完，结果直接喂给 phase 5 的 V 累加。
+在 `paged_attention_v1_kernel` 里 softmax 是 CUDA 线程块内一次性算完，结果直接喂给 phase 5 的 V 累加。
 
-v2 中每个 thread block 算的是 **partition 内的 partial softmax**，它需要把：
+`paged_attention_v2_kernel` 中每个 CUDA 线程块算的是 **partition 内的 partial softmax**，它需要把：
 - 该 partition 的局部 `qk_max`；
 - 该 partition 的局部 `exp_sum`（已经减过 `qk_max`）；
 - 该 partition 内 softmax · V 的局部输出（直接当成 V 的加权累加，未做最终归一化）；
 
-写到 global memory，留给 reduce kernel 用。
+写到 global memory，留给 `paged_attention_v2_reduce_kernel` 用。
 
 ```343:352:vllm/csrc/attention/attention_kernels.cuh
   // If partitioning is enabled, store the max logit and exp_sum.
@@ -128,13 +130,13 @@ partition 输出写在 `tmp_out`：
     ...
 ```
 
-注意这里的 `out_ptr` —— 在 v2 里它指向的就是 `tmp_out[seq_idx, head_idx, partition_idx, :]`。
+注意这里的 `out_ptr` —— 在 `paged_attention_v2_kernel` 里它指向的就是 `tmp_out[seq_idx, head_idx, partition_idx, :]`。
 
-每个 partition 的 `tmp_out` 当下"还没归一化"——即这就是 $\frac{\text{logits}_{partition}}{\sum \text{logits}_{partition}} \cdot V$，分母只是这个 partition 内部的 sum。reduce kernel 要做的就是用 max/exp_sum 把这些"局部归一化"调整成"全局归一化"。
+每个 partition 的 `tmp_out` 当下"还没归一化"——即这就是 $\frac{\text{logits}_{partition}}{\sum \text{logits}_{partition}} \cdot V$，分母只是这个 partition 内部的 sum。`paged_attention_v2_reduce_kernel` 要做的就是用 max/exp_sum 把这些"局部归一化"调整成"全局归一化"。
 
 ---
 
-## 8.3 reduce kernel：合并 partitions
+## 8.3 归约 kernel `paged_attention_v2_reduce_kernel`：合并 partitions
 
 ```562:664:vllm/csrc/attention/attention_kernels.cuh
 template <typename scalar_t, int HEAD_SIZE, int NUM_THREADS,
@@ -170,13 +172,13 @@ __global__ void paged_attention_v2_reduce_kernel(
   ...
 ```
 
-reduce kernel 的 grid 是 `(num_heads, num_seqs)`，**每个 (seq, head) 一个 block，作用是把这个序列在该 head 上的所有 partition 合成一个最终输出**。
+`paged_attention_v2_reduce_kernel` 的 grid 是 `(num_heads, num_seqs)`，**每个 (seq, head) 一个 CUDA 线程块，作用是把这个序列在该 head 上的所有 partition 合成一个最终输出**。
 
 ### 8.3.1 fast path：只有 1 个 partition
 
-如果序列实际只用了 1 个 partition（seq_len ≤ PARTITION_SIZE），不需要 reduce，直接 `tmp_out` 拷贝到 `out`。
+如果序列实际只用了 1 个 partition（seq_len ≤ PARTITION_SIZE），不需要做归约，`paged_attention_v2_reduce_kernel` 直接把 `tmp_out` 拷贝到 `out` 即可。
 
-### 8.3.2 真正 reduce 时的两个步骤
+### 8.3.2 真正归约时的两个步骤
 
 **Step A：算"全局 max"**
 
@@ -232,7 +234,7 @@ reduce kernel 的 grid 是 `(num_heads, num_seqs)`，**每个 (seq, head) 一个
   const float inv_global_exp_sum = __fdividef(1.0f, global_exp_sum + 1e-6f);
 ```
 
-**这段是整个 v2 kernel 的灵魂**。让我们用数学说清楚：
+**这段是整个 `paged_attention_v2_reduce_kernel` 的灵魂**。让我们用数学说清楚：
 
 partition $p$ 内做的是
 
@@ -282,13 +284,13 @@ partition $p$ 内做的是
   }
 ```
 
-每个线程负责 `head_size` 维度的若干个元素，遍历 `num_partitions`，做加权和。完美对应上面公式。
+每个 CUDA 线程负责 `head_size` 维度的若干个元素，遍历 `num_partitions`，做加权和。完美对应上面公式。
 
 写完，结束。
 
 ---
 
-## 8.4 v2 launcher 中开内存与启动两个 kernel
+## 8.4 v2 launcher 中开内存与启动两个 CUDA kernel
 
 ```70:91:vllm/csrc/attention/paged_attention_v2.cu
   T* out_ptr = reinterpret_cast<T*>(out.data_ptr());
@@ -314,10 +316,10 @@ partition $p$ 内做的是
 注意：
 
 - **`logits_size = PARTITION_SIZE * sizeof(float) = 2 KB`** —— 不再依赖 seq_len，shared memory 完全可控；
-- 计算 grid 多了 z 维 = `max_num_partitions`，吃满 SM；
-- reduce kernel 需要 `2 * num_partitions * 4 byte` 共享内存（max_logits + exp_sums），通常很小。
+- `paged_attention_v2_kernel` 的 grid 多了 z 维 = `max_num_partitions`，吃满 SM；
+- `paged_attention_v2_reduce_kernel` 需要 `2 * num_partitions * 4 byte` 共享内存（max_logits + exp_sums），通常很小。
 
-调用是按宏 `LAUNCH_PAGED_ATTENTION_V2(HEAD_SIZE)`：先启动计算 kernel，再启动 reduce kernel。两者**默认在同一个 stream 上**，自动按顺序串行：
+调用是按宏 `LAUNCH_PAGED_ATTENTION_V2(HEAD_SIZE)`：先启动 `paged_attention_v2_kernel`，再启动 `paged_attention_v2_reduce_kernel`。两者**默认在同一个 stream 上**，自动按顺序串行：
 
 ```26:41:vllm/csrc/attention/paged_attention_v2.cu
 #define LAUNCH_PAGED_ATTENTION_V2(HEAD_SIZE)                                   \
@@ -346,43 +348,44 @@ partition $p$ 内做的是
 
 ```
 seq_idx=0, head_idx=0
-seq_len = 1500, BLOCK_SIZE = 16, PARTITION_SIZE = 512  →  num_partitions = 3
+seq_len = 1500, KV BLOCK_SIZE = 16, PARTITION_SIZE = 512  →  num_partitions = 3
 
-   ┌─────────────────── partition 0 (token 0..511) ────────────────────┐
-   │ thread block (gridZ=0):                                            │
-   │   - 跑 v1 那套对 32 个 KV block 做 attention (用了 partial softmax) │
-   │   - 写 tmp_out[0,0,0,:], exp_sums[0,0,0], max_logits[0,0,0]        │
-   └─────────────────────────────────────────────────────────────────────┘
-   ┌─────────────────── partition 1 (token 512..1023) ──────────────────┐
-   │ thread block (gridZ=1): 同上                                       │
-   │   写 tmp_out[0,0,1,:], exp_sums[0,0,1], max_logits[0,0,1]          │
-   └─────────────────────────────────────────────────────────────────────┘
-   ┌─────────────────── partition 2 (token 1024..1499) ─────────────────┐
-   │ thread block (gridZ=2): 只算 30 个 block  (1500-1024)/16 = 29.75   │
-   │   写 tmp_out[0,0,2,:], exp_sums[0,0,2], max_logits[0,0,2]          │
-   └─────────────────────────────────────────────────────────────────────┘
+   ┌─────────────────── partition 0 (token 0..511) ────────────────────────────┐
+   │ paged_attention_v2_kernel 的 1 个 CUDA 线程块 (gridZ=0):                   │
+   │   - 跑 v1 那套对 32 个 KV block 做 attention (用了 partial softmax)        │
+   │   - 写 tmp_out[0,0,0,:], exp_sums[0,0,0], max_logits[0,0,0]                │
+   └────────────────────────────────────────────────────────────────────────────┘
+   ┌─────────────────── partition 1 (token 512..1023) ─────────────────────────┐
+   │ paged_attention_v2_kernel 的 1 个 CUDA 线程块 (gridZ=1): 同上              │
+   │   写 tmp_out[0,0,1,:], exp_sums[0,0,1], max_logits[0,0,1]                  │
+   └────────────────────────────────────────────────────────────────────────────┘
+   ┌─────────────────── partition 2 (token 1024..1499) ────────────────────────┐
+   │ paged_attention_v2_kernel 的 1 个 CUDA 线程块 (gridZ=2):                   │
+   │   只算 (1500-1024)/16 = 29.75 → 30 个 KV block                            │
+   │   写 tmp_out[0,0,2,:], exp_sums[0,0,2], max_logits[0,0,2]                  │
+   └────────────────────────────────────────────────────────────────────────────┘
 
-                        ▼  (v2 计算 kernel 全部完成)
+                        ▼  (paged_attention_v2_kernel 全部完成)
 
-   ┌──────────────── reduce kernel for (seq=0, head=0) ────────────────┐
-   │ 1) 取 max_logits[0..2] 找全局 max                                  │
-   │ 2) rescale exp_sums[0..2] -> 算 global_exp_sum                     │
-   │ 3) 对 head_size 每个元素：                                         │
-   │    out[0,0,h] = sum_p tmp_out[0,0,p,h] * exp_sums[p] / global_sum  │
-   └────────────────────────────────────────────────────────────────────┘
+   ┌──────────── paged_attention_v2_reduce_kernel for (seq=0, head=0) ──────────┐
+   │ 1) 取 max_logits[0..2] 找全局 max                                          │
+   │ 2) rescale exp_sums[0..2] -> 算 global_exp_sum                             │
+   │ 3) 对 head_size 每个元素：                                                 │
+   │    out[0,0,h] = sum_p tmp_out[0,0,p,h] * exp_sums[p] / global_sum          │
+   └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-这就是完整 v2 流程。
+这就是 `paged_attention_v2_kernel` + `paged_attention_v2_reduce_kernel` 的完整流程。
 
 ---
 
-## 8.6 vLLM 如何选择 v1 还是 v2？
+## 8.6 vLLM 如何选择 `paged_attention_v1_kernel` 还是 `paged_attention_v2_kernel`？
 
-历史代码里有一个简单启发式："如果 `max_seq_len > 8192` 且每个 sequence 平均超过 PARTITION_SIZE 个 token 用 v2，否则 v1"——但实际默认已经倾向于 v2，因为它在大多数情况下性能更稳定。
+历史代码里有一个简单启发式："如果 `max_seq_len > 8192` 且每个 sequence 平均超过 PARTITION_SIZE 个 token 用 `paged_attention_v2_kernel`，否则 `paged_attention_v1_kernel`"——但实际默认已经倾向于 v2，因为它在大多数情况下性能更稳定。
 
-更现代的 vLLM v1 引擎里，这个 paged attention v1/v2 主要是给 **AMD ROCm + 非 flash backend** 用的，主路径走 FlashAttention（参见第 3 章末尾）。
+更现代的 vLLM v1 引擎里，`paged_attention_v1_kernel` / `paged_attention_v2_kernel` 主要是给 **AMD ROCm + 非 flash backend** 用的，主路径走 FlashAttention（参见第 3 章末尾）。
 
-如果你想看哪些 backend 调到这两个 kernel，可以在源码里搜：
+如果你想看哪些 backend 调到这两个 CUDA kernel，可以在源码里搜：
 
 ```bash
 rg "ops\.paged_attention_v1\(|ops\.paged_attention_v2\("
@@ -392,10 +395,10 @@ rg "ops\.paged_attention_v1\(|ops\.paged_attention_v2\("
 
 ## 8.7 小结
 
-- v2 = 把序列方向"分页"，每个 partition 独立做 softmax，再用 max-trick 全局归约；
+- `paged_attention_v2_kernel` + `paged_attention_v2_reduce_kernel` = 把序列方向"分页"，每个 partition 独立做 softmax，再用 max-trick 全局归约；
 - 数学上等价于 FlashAttention 的 online softmax；
-- 两个 kernel 串行执行，第一个填 `tmp_out / exp_sums / max_logits`，第二个 reduce；
+- 两个 CUDA kernel 串行执行：`paged_attention_v2_kernel` 填 `tmp_out / exp_sums / max_logits`，`paged_attention_v2_reduce_kernel` 做归约；
 - shared memory 占用与 `PARTITION_SIZE` 成正比而非 seq_len，长序列友好；
 - 把"序列"也变成可并行维度，吃满 SM。
 
-到这一章为止，**vLLM PagedAttention 的全部核心数据结构和 kernel 已经讲完**。最后一章我们做一个端到端的回顾。
+到这一章为止，**vLLM PagedAttention 的全部核心数据结构和 CUDA / Triton kernel 已经讲完**。最后一章我们做一个端到端的回顾。

@@ -100,17 +100,19 @@ seq.block_table = [block_id_0, block_id_1, block_id_2, ...]
 
 **前提：模型已经把当前 batch 里所有 token 的 K/V 算出来了**，shape 是 `[num_tokens, num_kv_heads, head_size]`。我们要把它们"散播"到 block pool 里正确的位置。
 
-vLLM 不直接给 kernel 喂 block_table——而是先把每个 token 要写到的"具体物理位置"算出来，存到一个一维数组里：
+vLLM 不直接给 `reshape_and_cache_kernel` 喂 block_table——而是先把每个 token 要写到的"具体物理位置"算出来，存到一个一维数组里：
 
 ```python
 slot_mapping[i] = block_table[seq_of_i][i // block_size] * block_size + (i % block_size)
 ```
 
-`slot_mapping` 长度等于 batch 里 token 总数，每一项都是「物理 block 池里的全局槽位 id」。
+`slot_mapping` 长度等于 batch 里 token 总数，每一项都是「物理 KV block 池里的全局槽位 id」。
 
-然后调用 `reshape_and_cache_kernel`（见第 6 章），这个 kernel 让每个 thread block 处理一个 token：
+然后调用 `reshape_and_cache_kernel`（见第 6 章），这个 kernel 让每个 CUDA 线程块（thread block，注意不是 KV block）处理一个 token：
 
 > 「我是第 `token_idx` 个 token，去 `slot_mapping[token_idx]` 找到我该住的位置，然后把我的 K、V 拷过去。」
+
+> 这里"为什么不直接传 `block_table` 而要先展平成 `slot_mapping`"的完整推导见番外篇 [`02_ex_写入.md`](./02_ex_写入.md)，那篇也讲清了"CUDA 线程块"和"KV block"两个 block 的撞名问题。
 
 ---
 
@@ -123,24 +125,24 @@ decode 阶段每次只产生一个新 token，对每个序列：
 3. softmax → 概率向量；
 4. 概率向量 × `V` → 输出向量。
 
-这步骤里的 K、V 散落在多个物理 block 中。**`paged_attention_kernel` 拿到 `block_table` 后，按页索引去取数即可**。
+这步骤里的 K、V 散落在多个物理 KV block 中。**`paged_attention_v1_kernel` / `paged_attention_v2_kernel` 拿到 `block_table` 后，按页索引去取数即可**。
 
 GPU 上的实现技巧（在第 7 章详细展开）：
 
 - **Grid 维度安排**：`(num_heads, num_seqs, [num_partitions])`。
   - x 维 = head index：每个 head 互相独立；
   - y 维 = sequence index：每条序列互相独立；
-  - z 维 = partition index（仅 v2 用）：把超长序列再切片以并行。
-- **一个 thread block 内**：
+  - z 维 = partition index（仅 `paged_attention_v2_kernel` 用）：把超长序列再切片以并行。
+- **一个 CUDA 线程块（thread block）内**（再次提醒：CUDA 线程块 ≠ KV block）：
   - 几个 warp 共同处理一个序列 × 一个 head 的所有 KV block；
-  - 每个 warp 负责**一组 block**（比如 NUM_WARPS=4，那么 warp_i 处理 block_idx % 4 == i 的那些 block）；
-  - warp 内多个线程组（thread group）协同把一个 block 里所有 token 的 K 读出来与 `q` 做点积。
+  - 每个 warp 负责**一组 KV block**（比如 NUM_WARPS=4，那么 warp_i 处理 `block_idx % 4 == i` 的那些 KV block）；
+  - warp 内多个线程组（thread group）协同把一个 KV block 里所有 token 的 K 读出来与 `q` 做点积。
 
 **最巧妙的一步：softmax**
 
-vLLM 在 v1 kernel 里做的是「先把所有 logits 算完写到 shared memory，然后整个 thread block 一起做 softmax」——简单直接，但当 `seq_len` 很大时 shared memory 不够；
+`paged_attention_v1_kernel` 里做的是「先把所有 logits 算完写到 shared memory，然后整个 CUDA 线程块一起做 softmax」——简单直接，但当 `seq_len` 很大时 shared memory 不够；
 
-v2 引入了 **partition + 在线归约**：把序列切成多段，每段分别算「partial softmax」，最后 reduce kernel 再用 max-trick 合并起来。这本质是 FlashAttention-style 的 online softmax 做法。
+`paged_attention_v2_kernel` 引入了 **partition + 在线归约**：把序列切成多段，每段分别算「partial softmax」，最后由 `paged_attention_v2_reduce_kernel` 用 max-trick 合并起来。这本质是 FlashAttention-style 的 online softmax 做法。
 
 ---
 
@@ -173,22 +175,110 @@ token 5 →  9 * 4 + 1 = 37
 
 启动 `reshape_and_cache_kernel`：
 
-- thread block 0 处理 token 0：拷贝 K、V 到 `key_cache[17, ..., 0, ...]`、`value_cache[17, ..., 0]`
-- thread block 5 处理 token 5：拷贝 K、V 到 `key_cache[9, ..., 1, ...]`、`value_cache[9, ..., 1]`
+- CUDA 线程块 0 处理 token 0：拷贝 K、V 到 `key_cache[17, ..., 0, ...]`、`value_cache[17, ..., 0]`
+- CUDA 线程块 5 处理 token 5：拷贝 K、V 到 `key_cache[9, ..., 1, ...]`、`value_cache[9, ..., 1]`
 
 ### Step 3: 第一个 decode 步
 
-模型 forward 输入只有 1 个 token（最后一个 prompt token 的下一个），输出 `q.shape = [1, num_heads, head_size]`。
+#### 3.0 起点：prefill 已经把 t5 位置的 logits 出完了
 
-启动 `paged_attention_v1_kernel`，传入：
+Step 2 的最后，模型对 prompt 的最后一个位置 `t5` 已经输出了 logits（vocab 大小的概率分布），采样出**新 token `t6`**。decode 第一步要做的就是：**只把 `t6` 这一个 token 喂回模型**，让模型再吐出 `t6` 位置的 logits，从而采样出 `t7`。
 
-- `q`、`key_cache`、`value_cache`
-- `block_tables`（这一行是 `[17, 9]`）
-- `seq_lens`（这一项是 `6`，告诉 kernel 第二个 block 只用了前两个槽位）
+> 注意：从 decode 开始，每一步**只输入 1 个 token**——上一步刚生成的那一个。这是 decoder-only 自回归推理的标志特征。
 
-kernel 自己按 `block_tables` 去 `key_cache[17]`、`key_cache[9]` 取数，做完整套 softmax(QK^T)V。
+#### 3.1 调度器先看页表够不够
 
-**整个过程没有任何"显存复制"或"重排"**——所有的"物理-逻辑"映射都通过 block_table 间接寻址完成。这就是 PagedAttention 又快又省的根本原因。
+调度器拿到"req 要新增 1 个 token"这个事件，先算一下当前 `block_table = [17, 9]` 够不够再装一个 token：
+
+- 当前序列长度 = 6（`t0..t5` 都已写入 cache）；
+- `t6` 在序列里的位置 index = 6；
+- `block_index = 6 // 4 = 1`（落在 block_table 的第 1 项，也就是 KV block **9** 上）；
+- `block_offset = 6 % 4 = 2`（block 9 的槽位 2 还空着，前面 0、1 被 `t4, t5` 占了）；
+- 所以**不需要分配新的 KV block**，`block_table` 还是 `[17, 9]`。
+
+调度器顺手算好 `slot_mapping`：
+
+```
+slot_mapping = [9 * 4 + 2] = [38]
+```
+
+只有 1 项，因为这个 step 只新增了 1 个 token。
+
+#### 3.2 模型 forward 内部到底发生了什么
+
+`t6` 的 embedding 进到模型，对每一层 transformer 走如下流程（这是关键的一层）：
+
+```python
+# (a) QKV projection: 把这 1 个 token 的 hidden state 投影成 q, k, v
+qkv = self.qkv_proj(hidden_t6)         # hidden_t6.shape = [1, hidden_size]
+q, k, v = split(qkv)
+# q.shape = [1, num_heads, head_size]            ← 1 个 query token
+# k.shape = [1, num_kv_heads, head_size]         ← 1 个 token 的 K
+# v.shape = [1, num_kv_heads, head_size]
+
+# (b) 把 t6 的 K/V 写进 KV cache（slot 38）
+reshape_and_cache_kernel(
+    k, v,
+    key_cache, value_cache,
+    slot_mapping=[38],
+)
+# 写完后 KV cache 里 t0..t6 全都齐了（block 17 满,block 9 用了槽位 0/1/2）
+
+# (c) 算 attention
+output = paged_attention_v1_kernel(
+    q,                            # [1, num_heads, head_size]
+    key_cache, value_cache,
+    block_tables=[[17, 9]],       # 这条序列的页表
+    seq_lens=[7],                 # 序列总长度=7（包含刚写入的 t6 自己）
+)
+# output.shape = [1, num_heads, head_size]
+
+# (d) 输出投影
+hidden_out = self.o_proj(output)
+```
+
+> 这里有个特别容易踩的坑：**`q` 不是 forward 的最终输出**，而是 forward 内部 QKV projection 出来的中间张量。一层 transformer 的最终输出是 `hidden_out`（再过 FFN、norm 等等）；最终模型输出的是经过最后一层 LM head 后的 logits。`q` 只在这一层 attention 内部活那么一小会儿。
+
+#### 3.3 `paged_attention_v1_kernel` 内部：按页跳着读 K/V
+
+kernel 拿到 `block_tables=[[17, 9]]` 和 `seq_lens=[7]` 后，要算的就是：
+
+```
+output = softmax( q · K[t0..t6]^T / sqrt(d) ) · V[t0..t6]
+```
+
+但 **`K[t0..t6]` 这 7 个向量并不在显存里连续摆**：
+
+- `K[t0..t3]` 在 `key_cache[17, ...]` 里（block 17 的槽位 0~3）；
+- `K[t4..t6]` 在 `key_cache[9, ...]` 里（block 9 的槽位 0~2，槽位 3 还没写）。
+
+kernel 内部的循环大致是这样的（伪码，第 7 章会真正读源码）：
+
+```
+for block_idx in range(ceil(seq_len / block_size)):       # 0, 1
+    physical_block = block_table[block_idx]               # 17, 然后 9
+    for slot_in_block in range(block_size):               # 0..3
+        global_token_idx = block_idx * block_size + slot_in_block
+        if global_token_idx >= seq_len:                   # 7 之后越界,跳过
+            break
+        K_t = key_cache[physical_block, ..., slot_in_block, ...]
+        V_t = value_cache[physical_block, ..., slot_in_block]
+        累加 q · K_t 到 logits[global_token_idx]
+        # ... 等所有 logits 算完,做 softmax,再乘 V ...
+```
+
+整个过程 kernel 看到的是**两条独立的"指针"**：第一段指向 `key_cache[17]` 起始，第二段指向 `key_cache[9]` 起始。"`t0..t3` 和 `t4..t6` 不连续"对它毫无影响——只要查一次 `block_table` 就拿到了下一段的指针。
+
+#### 3.4 这一步的本质：所有"逻辑→物理"的翻译都靠两张小表
+
+回看一下 decode 这一步真正做了什么：
+
+| 步骤 | 用了哪张表 | 表的尺寸 |
+|------|-----------|---------|
+| 写新 token 的 K/V（`reshape_and_cache_kernel`） | `slot_mapping = [38]` | `[1]`，1 个数 |
+| 读历史 K/V 做 attention（`paged_attention_v1_kernel`） | `block_tables = [[17, 9]]` | `[1, 2]`，2 个数 |
+
+**整个过程没有任何"显存复制"或"重排"**——KV cache 里 `t0..t3` 和 `t4..t6` 永远各自待在 block 17 和 block 9 里不动，所有的"物理-逻辑"映射都通过这两张小表的间接寻址完成。这就是 PagedAttention 又快又省的根本原因。
 
 ---
 
@@ -198,11 +288,11 @@ kernel 自己按 `block_tables` 去 `key_cache[17]`、`key_cache[9]` 取数，�
 
 vLLM 的做法：
 
-1. 当一个 block 被填满，就给它的内容算一个哈希；
+1. 当一个 KV block 被填满，就给它的内容算一个哈希；
 2. 哈希存进 `cached_block_hash_to_block` 字典；
-3. 新请求来时，按 token 段算同样的哈希，**命中就直接复用那个物理 block**（block_table 直接指过去），并把那个 block 的 ref_cnt += 1；
-4. 当一条序列结束，ref_cnt -= 1；只有 ref_cnt == 0 的 block 才会回 free pool 等待复用/淘汰。
+3. 新请求来时，按 token 段算同样的哈希，**命中就直接复用那个物理 KV block**（block_table 直接指过去），并把那个 KV block 的 ref_cnt += 1；
+4. 当一条序列结束，ref_cnt -= 1；只有 ref_cnt == 0 的 KV block 才会回 free pool 等待复用/淘汰。
 
-这套全在 Python 层做（`vllm/v1/core/block_pool.py`），kernel 完全不需要改。这就是分页带来的"白送"特性。
+这套全在 Python 层做（`vllm/v1/core/block_pool.py`），CUDA / Triton kernel 完全不需要改。这就是分页带来的"白送"特性。
 
 > 下一章：第 3 章 "KV cache 的张量布局"，我们要进入到张量 shape 这个细节级别，搞清楚 `[num_blocks, num_heads, head_size/x, block_size, x]` 这串看起来很玄学的维度顺序到底为什么这么设计。

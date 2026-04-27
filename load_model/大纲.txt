@@ -1,0 +1,404 @@
+在之前的流程中，我们一直默认 vLLM 已经完成了模型的加载。在本节课中，我们将深入学习 vLLM 是如何加载模型的：包括在实例化模型结构后，如何加载模型算子的权重，以及融合算子的加载过程；此外，还会介绍模型结构的注册机制。总体来看，模型的加载流程为：load_model 的整体流程是 Executor -> Worker.load_model() -> ModelRunner.load_model()。
+本文首先聚焦于 ModelRunner.load_model 函数。该函数位于 GPUModelRunner 中，并由 WorkerProcess 中的 self.worker.load_model() 调用。其中，load_model 内部的 model_loader.load_model 是实际负责模型文件查找和权重加载的核心方法。我们需要传入的不仅有 vLLM 的相关配置，更重要的是与模型相关的配置 self.model_config。接下来，我们将对该配置对象进行 dump 并查看其内容，重点关注其中的两个关键字段。
+architecture = 'Qwen3ForCausalLM'
+model = '/home/test_fss/code/vllm_learn/Qwen3-1.7B
+
+另外还有关于模型并行的信息，以下两条表示4路TP，模型权重按此切分
+parallel_config.tensor_parallel_size=4
+parallel_config.world_size=4
+当前 worker 是第几个 TP rank，取值为（0,3）
+parallel_config.rank=1
+一个是指定了当前的模型架构，另一个是指定了模型的位置，可以是本地路径，也可以是远程地址。其余的关键参数则被打包在 model_config 中。此外，还有一些值得注意的配置项，包括分词器（tokenizer）、模型的数据类型（dtype）、量化类型、以及 max_model_len 等关键参数。
+def load_model(self, eep_scale_up: bool = False) -> None:
+        """
+        Args:
+            eep_scale_up: the model loading is for elastic EP scale up.
+        """
+        logger.info("Starting to load model %s...", self.model_config.model)
+
+        with DeviceMemoryProfiler() as m:
+            time_before_load = time.perf_counter()
+            model_loader = get_model_loader(self.load_config)
+            logger.info("Loading model from scratch...")
+            self.model = model_loader.load_model(
+                vllm_config=self.vllm_config, model_config=self.model_config)
+随后我们来看 load_model 的实现，其主要流程包括获取设备配置以确定目标设备，以及获取模型配置以初始化模型结构。
+    def load_model(self, vllm_config: VllmConfig,
+                   model_config: ModelConfig) -> nn.Module:
+        """Load a model with the given configurations."""
+        device_config = vllm_config.device_config
+        load_config = vllm_config.load_config
+        load_device = device_config.device if load_config.device is None else \
+                      load_config.device
+        target_device = torch.device(load_device)
+        with set_default_torch_dtype(model_config.dtype):
+            with target_device:
+                # 1. 实例化模型架构（现在模型没权重）
+                model = initialize_model(vllm_config=vllm_config,
+                                         model_config=model_config)
+
+            logger.debug("Loading weights on %s ...", load_device)
+            # Quantization does not happen in `load_weights` but after it
+            # 2. 加载权重
+            self.load_weights(model, model_config)
+            process_weights_after_loading(model, model_config, target_device)
+        return model.eval()
+我们设置了 tp = 4，即在4张 GPU 上进行张量并行（Tensor Parallelism），每张 GPU 承担两个分片。对于 vLLM 的架构而言，Worker 是之前提到的工作组件，负责接收来自 EngineProcess 的 RPC 请求，并调度 GPUModelRunner 来执行模型计算。每个 GPU 对应一个独立的 Worker，而每个 Worker 内部都持有一个 GPUModelRunner 实例，并加载了相应分片后的模型权重。
+暂时无法在飞书文档外展示此内容
+initialize_model
+实例化模型架构，但是不包括权重加载的部分
+这里要做的事情首先是将模型名称对注册表ModelRegistry中的所有模型结构进行索引，如果开发者需要让vLLM将新的模型支持到vLLM首先需要实现该模型的结构，随后再将str和模型结构的键值对写入到ModelRegistry中，所以我们在之后就可以用对应的str，如上文中的'Qwen3ForCausalLM'，先来看一下这个结构在ModelRegistry是怎样的。
+1. 获取之前以 model_config 形式传入的模型结构信息，即architectures字段中的值 'Qwen3ForCausalLM'。
+2. 通过 model_config.registry 获取全局唯一的ModelRegistry实例。
+3. 调用 ModelRegistry 实例的 resolve_model_cls 方法，根据传入的模型结构名称查找对应的模型类。该方法返回的是一个注册项（registry entry），其具体结构将在后续章节中详细分析，此处我们只需了解整体流程即可。
+4. 在 _ModelRegistry 类内部，维护了一个类变量 self.models，用于记录系统中所有已注册的模型类。每个注册项包含两个关键字段：module_name，表示模型类所在的模块路径（即 Python 文件路径）；model_class_name，表示实际要实例化的模型类名。通过传入的 arch_name（如 'Qwen3ForCausalLM'），可在 self.models 中查找到对应的注册项，进而动态导入模块并实例化相应的模型类。
+暂时无法在飞书文档外展示此内容
+def initialize_model(
+    vllm_config: VllmConfig,
+    *,
+    prefix: str = "",
+    model_class: Optional[type[nn.Module]] = None,
+    model_config: Optional[ModelConfig] = None,
+) -> nn.Module:
+    """Initialize a model with the given configurations."""
+ 
+    model_class, _ = get_model_architecture(model_config)
+    
+def get_model_architecture(
+        model_config: ModelConfig) -> tuple[type[nn.Module], str]:
+    architectures = getattr(model_config.hf_config, "architectures", [])
+    model_cls, arch = model_config.registry.resolve_model_cls(
+        architectures,
+        model_config=model_config,
+    )
+resolve_model_cls方法从注册表中返回的结果格式如下
+arch_name:(module, model_class_name)
+1. 当获取到module_name之后，我们导入对应的模块，并获取其中的类型信息（也就是我们要实例化的类）。importlib.import_module是一个 Python 标准库函数，它根据字符串形式的路径动态地导入一个 Python 模块。
+def load_model_cls(self) -> type[nn.Module]:
+    mod = importlib.import_module(self.module_name)
+    return getattr(mod, self.class_name)
+2. 获取到模型类的module之后，返回到 get_model_architecture 函数中。此时我们已掌握两个关键信息：一是模型的名称（architecture name），二是模型的模块，即 arch 和 model_cls（由 load_model_cls 获取）。
+3. 上述获取的 model_cls 仍是一个未实例化的类模块，而非实际运行时的模型实例。真正的实例化将在后续流程中进行，具体发生在 initialize_model 函数的后半部分。实例化时需传入模型配置、参数张量等必要信息，详细实现可参考对应源码。
+注册新模型的过程
+在上一节中我们在ModelRegistry中找到了qwen3的定义，那么这一节课中我们就来看看模型的定义是怎么被注册到ModelRegistry当中的，这是它在全局当中的实例化：
+ModelRegistry = _ModelRegistry({
+    model_arch:
+    _LazyRegisteredModel(
+        # module_name，表示模型类所在的模块路径（即 Python 文件路径）；
+        # model_class_name，表示实际要实例化的模型类名。
+        module_name=f"vllm.model_executor.models.{mod_relname}",
+        class_name=cls_name,
+    )
+    # 可以看出模型项是放在_VLLM_MODELS中的，在初始化的时候插入其中
+    for model_arch, (mod_relname, cls_name) in _VLLM_MODELS.items()
+})
+这里的三元组对大家来说应该非常熟悉：model_arch, (mod_relname, cls_name)。以上文中的例子为例，即为 ('Qwen3ForCausalLM', ('vllm.model_executor.models.qwen3', 'Qwen3ForCausalLM'))。在 ModelRegistry 实例化过程中，这些类信息会被注册到其内部的 models 变量中。该变量是一个字典（或映射结构），每一项对应一个这样的三元组，用于记录模型架构名称与其对应模块路径和类名之间的映射关系。
+接下来我们查看 _VLLM_MODELS 的定义，其中每一项正是这样一个三元组。通过查找可以定位到 Qwen3 对应的注册项，这表明 Qwen3 的模型类在此处被正式注册到模型注册表中，供后续在模型加载时通过名称查找到对应的实现类并进行实例化访问。
+_VLLM_MODELS = {
+    **_TEXT_GENERATION_MODELS,
+    **_EMBEDDING_MODELS,
+    **_CROSS_ENCODER_MODELS,
+    **_MULTIMODAL_MODELS,
+    **_SPECULATIVE_DECODING_MODELS,
+    **_TRANSFORMERS_SUPPORTED_MODELS,
+    **_TRANSFORMERS_BACKEND_MODELS,
+}
+
+_TEXT_GENERATION_MODELS = {
+    "Qwen3ForCausalLM": ("qwen3", "Qwen3ForCausalLM"),
+}
+如果我们需要支持一个新的模型，只需要在这里插入一个新的项就可以了，前提是有它的相关实现。
+让 vLLM 支持一个新的模型
+我们的模型是一个示例模型，结构为单层 MLP，所有相关文件位于 code/course6 目录下。简单介绍配置中的关键参数："architectures" 字段即为上文中三元组的 key，用于唯一标识该模型类型；此外还包含模型所需的其他配置参数，特别是针对 MLP 层的设置。由于该模型仅由一个单一的 MLP 层构成，因此整体结构简单，无需处理多层或复杂模块间的连接逻辑。
+{
+  "architectures": [
+    "MLPModel"
+  ],
+  "dtype": "float32",
+  "hidden_dim": 256,
+  "input_dim": 128,
+  "model_type": "llama",
+  "output_dim": 10,
+  "pad_token_id": -1,
+  "transformers_version": "4.56.1",
+  "vocab_size": 1024
+}
+模型的定义如下， 它由两个Linear层和一个激活算子ReLU组成，分别是self.fc1和self.fc2和self.relu。
+class MLPConfig(PretrainedConfig):
+    model_type = "llama"  
+    def __init__(self, input_dim=128, hidden_dim=256, output_dim=10, **kwargs):
+        super().__init__(**kwargs)
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+        self.output_dim = output_dim
+        self.vocab_size = 1024
+        self.pad_token_id = -1
+
+from transformers import PreTrainedModel
+import torch.nn as nn
+
+class MLPModel(PreTrainedModel):
+    config_class = MLPConfig
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.embed_tokens = nn.Embedding(
+            config.vocab_size,
+            config.input_dim,
+            padding_idx=config.pad_token_id,
+        )
+        self.fc1 = nn.Linear(config.input_dim, config.hidden_dim)
+        self.relu = nn.ReLU()
+        self.fc2 = nn.Linear(config.hidden_dim, config.output_dim)
+
+    def forward(self, x):
+        x = self.fc1(self.embed_tokens(x))
+        x = self.relu(x)
+        return self.fc2(x)
+随后需要将模型以 Hugging Face 格式进行导出，原因在于 vLLM 原生支持 Hugging Face 的模型格式，后续我们也会对 vLLM 加载该格式中模型权重的流程进行详细分析。导出代码主要分为三部分：
+1. 模型配置（config）的实例化，用于定义模型的基本参数和结构信息；
+2. 模型实例的创建，并调用 save_pretrained 方法将其保存为 Hugging Face 格式；
+3. 词表文件的导出，尽管在当前示例中我们仅用于演示，并不会实际使用该词表进行分词操作，但仍需一并导出以符合 Hugging Face 模型的标准目录结构。
+config = MLPConfig(input_dim=128, hidden_dim=256, output_dim=10)
+model = MLPModel(config)
+
+# 保存为 Hugging Face 格式
+model.save_pretrained("/home/test_fss/code/vllm_learn/code/course6/mlp_model")
+
+from transformers import AutoTokenizer
+
+# 用个最小的 tokenizer 占位
+tokenizer = AutoTokenizer.from_pretrained("gpt2")
+tokenizer.save_pretrained("/home/test_fss/code/vllm_learn/code/course6/mlp_model")
+Hugging Face 格式的模型导出后，还需要在 vLLM 端添加对应的模型定义，请见vllm/model_executor/models/mlp.py。
+1. 在该文件中，需要构建一个 MLP 模型，其内部的算子和计算流程必须与导出时保持一致，即包含两个线性层（Linear）和一个 ReLU 激活函数。
+2. 值得一提的是，这里的词表实际对应模型中的 self.embed_tokens 模块，其作用是将输入的 token_ids 映射到连续的向量空间，作为模型的输入表示。
+3. 目前，我们已经定义好了具体的模型模块 models/mlp.py 以及其中的类 MLPModel，接下来需要将其注册到全局的 ModelRegistry 中，以便在模型加载时能够根据架构名称正确查找并实例化该模型。
+具体的注册方法如下：
+_TEXT_GENERATION_MODELS = {
+     "MLPForCausalLM": ("mlp", "MLPForCausalLM"),
+model_executor/models/mlp.py中应该新添加如下的定义，其中class MLPForCausalLM(nn.Module)是具体是这个类的封装，我们在下文中将配合模型权重的加载去讲解。
+class MLPForCausalLM(nn.Module):
+    pass
+    
+class MLPModel(nn.Module):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        super().__init__()
+        cfg = vllm_config.model_config.hf_config
+        quant_config = vllm_config.quant_config
+        """
+            self.fc1 = nn.Linear(config.input_dim, config.hidden_dim)
+            self.relu = nn.ReLU()
+            self.fc2 = nn.Linear(config.hidden_dim, config.output_dim)
+        """
+        self.embed_tokens = VocabParallelEmbedding(
+            cfg.vocab_size,
+            cfg.input_dim,
+            quant_config=vllm_config.quant_config,
+        )
+
+        self.fc1 = RowParallelLinear(
+            cfg.input_dim, cfg.hidden_dim, bias=True, quant_config=quant_config
+        )
+        self.act = nn.ReLU()
+        self.fc2 = RowParallelLinear(
+            cfg.hidden_dim, cfg.output_dim, bias=True, quant_config=quant_config
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        intermediate_tensors: Optional[IntermediateTensors] = None,
+        inputs_embeds: Optional[torch.Tensor] = None,
+    ) -> Union[torch.Tensor, IntermediateTensors]:
+        x = self.embed_tokens(input_ids)
+        x, _ = self.fc1(x)
+        x = self.act(x)
+        x, _ = self.fc2(x)
+        return x
+模型权重的加载流程
+从本文图一中可以看出，每个 GPUModelRunner 都对应一个模型的分片。因此，权重加载的过程可以从 GPUModelRunner 类的 load_model 方法开始分析，具体的权重加载操作在 model_loader.load_model 中执行。
+def load_model(self, eep_scale_up: bool = False) -> None:
+    logger.info("Starting to load model %s...", self.model_config.model)
+
+    with DeviceMemoryProfiler() as m:
+         model_loader = get_model_loader(self.load_config)
+         logger.info("Loading model from scratch...")
+         self.model = model_loader.load_model(vllm_config=self.vllm_config, model_config=self.model_config)
+随后进入之前分析过的 BaseModelLoader 类中的 load_model 方法。我们先回顾一下：在 initialize_model 中，会根据模型名称从注册表 ModelRegistry 中查找对应的模块及模型类定义，并结合配置文件中的参数实例化该模型类。
+def load_model(self, vllm_config: VllmConfig,
+                     model_config: ModelConfig) -> nn.Module:
+    """Load a model with the given configurations."""
+    device_config = vllm_config.device_config
+    load_config = vllm_config.load_config
+    load_device = device_config.device if load_config.device is None else \
+                 load_config.device
+    target_device = torch.device(load_device)
+    with set_default_torch_dtype(model_config.dtype):
+        with target_device:
+            model = initialize_model(vllm_config=vllm_config,
+                                     model_config=model_config)
+        # 开始模型权重的加载流程
+        self.load_weights(model, model_config)
+权重加载的流程从 self.load_weights 开始，传入的是模型的配置。其中，model_config中一个关键的配置项是模型的名称以及权重文件所在的位置，这将直接影响权重加载的路径与处理逻辑。随后便是 self.load_weights 方法的具体实现：
+class DefaultModelLoader(BaseModelLoader):
+    def load_weights(self, model: nn.Module,
+                     model_config: ModelConfig) -> None:
+        weights_to_load = {name for name, _ in model.named_parameters()}
+        loaded_weights = model.load_weights(
+            self.get_all_weights(model_config, model))
+        self.counter_after_loading_weights = time.perf_counter()
+    
+        if model_config.quantization is None and loaded_weights is not None:
+            weights_not_loaded = weights_to_load - loaded_weights
+            if weights_not_loaded:
+                raise ValueError("Following weights were not initialized from "
+                                 f"checkpoint: {weights_not_loaded}")
+在进入 load_weights 加载权重之前，需要先从 model_config 配置中获取模型所需的所有权重信息，这一过程通过调用 get_all_weights 方法完成。
+class DefaultModelLoader(BaseModelLoader):
+    def _get_weights_iterator(
+        self, source: "Source"
+    ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        """Get an iterator for the model weights based on the load format."""
+        hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
+            source.model_or_path, source.revision, source.fall_back_to_pt,
+            source.allow_patterns_overrides)
+        ...
+        ...
+        if use_safetensors:
+            if self.load_config.load_format == "fastsafetensors":
+                weights_iterator = fastsafetensors_weights_iterator(
+                    hf_weights_files,
+                    self.load_config.use_tqdm_on_load,
+                )
+            else:
+                weights_iterator = safetensors_weights_iterator(
+                    hf_weights_files,
+                    self.load_config.use_tqdm_on_load,
+                )
+                
+    def get_all_weights(
+        self,
+        model_config: ModelConfig,
+        model: nn.Module,
+    ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        primary_weights = DefaultModelLoader.Source(
+            model_config.model,
+            model_config.revision,
+            prefix="",
+            fall_back_to_pt=getattr(model, "fall_back_to_pt_during_load",
+                                    True),
+            allow_patterns_overrides=getattr(model, "allow_patterns_overrides",
+                                             None),
+        )
+        yield from self._get_weights_iterator(primary_weights)
+1. 获取模型中所有需要加载权重的参数
+weights_to_load = {name for name, _ in model.named_parameters()}
+2. 根据模型的配置文件来获取权重的迭代器，也就是其中的yield from self._get_weights_iterator(primary_weights)。迭代器根据模型文件的类型会各有不同，在这里我们先是获取模型所保存的文件夹以及文件夹中的模型文件，分别是hf_folder和hf_weights_files。随后就是要根据模型文件的类型返回不同的迭代器，以下是hf_weight_files的打印信息，可以看到为了加载qwen3-1.7b的模型，我们需要如下的两个模型文件。
+['/home/test_fss/.cache/huggingface/hub/models--Qwen--Qwen3-1.7B/snapshots/70d244cc86cc...908b1ad5e/model-00001-of-00002.safetensors', 
+'/home/test_fss/.cache/huggingface/hub/models--Qwen--Qwen3-1.7B/snapshots/70d244cc86cc...908b1ad5e/model-00002-of-00002.safetensors']
+  hf_folder为其中的/home/test_fss/.cache/huggingface/hub/models--Qwen--Qwen3-1.7B/snapshots/70d244cc86ccca08cf5af4e1e306ecf908b1ad5e，这里返回的迭代器weights_iterator类似于：
+  name, param的键值对进行返回，迭代一次返回一组每组中包含name和param，其中name是权重的名称，param 就是真正的 PyTorch 张量（torch.Tensor），也就是模型里对应参数的权重值本身，还包括维度、数据、设备等相关的信息，但是当前的维度还是在CPU上的，如果后续模型需要在GPU上运行还有一个拷贝CPU权重到GPU上的过程。
+3. 根据以上我们就获得一个模型相关的所有权重，也就是它的迭代器用迭代器的好处就是我们不用一次性把权重文件加载到内存中，而防止占用一大块内存。那么在以上过程中获取的迭代器如下。随后就要用model.load_weights方法对其中的权重进行迭代加载。
+
+class Qwen3ForCausalLM(nn.Module, SupportsLoRA, SupportsPP, SupportsEagle3):
+    def load_weights(self, weights: Iterable[tuple[str,
+                                                   torch.Tensor]]) -> set[str]:
+        loader = AutoWeightsLoader(
+            self,
+            skip_prefixes=(["lm_head."]
+                           if self.config.tie_word_embeddings else None),
+        )
+        return loader.load_weights(weights)
+  这里使用的就是 vLLM 自带的权重加载函数 AutoWeightsLoader，在这个函数中做的事情看似简单，实则承担了模型权重加载过程中的关键调度职责：即根据配置自动选择合适的权重加载器（loader），并对当前模块完成权重的加载。具体来说，权重来源于 self.get_all_weights(model_config, model) 这一接口所返回的生成器（generator）。该方法会遍历根据权重的类型获取一个可迭代的 (tensor_name, shard_tensor) 结构流，并且供给本模型中所有带参数的nn.Module子模块逐层完成权重填充。
+  因此，当前完整的调用链条如下：
+  1. DefaultModelLoader开始的load_weights，并根据不同的模型进入到步骤b，以下以Qwen3模型为例
+  2. Qwen3ForCausalLM.load_weights（入口）
+  3.  转发至 AutoWeightsLoader.load_weights
+  4. AutoWeightsLoader 枚举 Qwen3ForCausalLM 实例中的所有子模块（即构成该模型的所有 nn.Module 组件）
+  5. 将每个子模块调用.load_weights() 方法并传入它对应的权重。
+  关键点在于第 3 步：尽管 Qwen3ForCausalLM中实际工作的Qwen3Model 是一个新的顶层类，但其底层架构继承自 Qwen2Model ，且并未新增额外的新的参数结构，所以当AutoWeightsLoader对Qwen3ForCausalLM中的实例的子模块（nn.Module）进行遍历的时候，首先会获取到的是Qwen2Model，并在随后调用Qwen2Model.load_weights方法并传入来自get_all_weights的该子模块（nn.Module）对应的权重。
+4.  Qwen2Model 中的算子可以分为两类：一类称为融合算子，另一类称为非融合算子。对于融合算子而言，多个原始算子的权重会被合并加载到单个算子中，并在加载过程中考虑模型并行（TP）的分片策略。
+  以 Qwen 模型中的 qkv_proj 算子为例，它将输入激活一次性投影为 query、key 和 value 三个部分。因此，该算子的输出维度为 [batch_size, seq_len, (num_heads + 2 * num_kv_heads) * head_dim]，随后通过 .split() 操作将其拆分为 q、k、v 三部分。相比三次独立的小 GEMM 计算，单次大 GEMM 更高效，尤其能减少 CUDA kernel 的启动开销，并降低对输入张量的重复读取。
+  因此，在加载权重时，需要将原本分别存储的 wq、wk、wv 权重合并到一个 vLLM 融合算子中，这就涉及融合算子的权重加载问题。这里的 qkv_proj 将原先 q_proj、k_proj、v_proj 三个算子对应的权重进行融合，融合方式是将各自的权重按顺序拷贝至新算子对应权重张量的指定起始与结束位置。具体步骤可分为：
+    - for name, loaded_weight in weights:对权重进行遍历；
+    - if weight_name not in name: 只处理需要融合的权重，也就是stacked_params_mapping加载的权重，也就是当前处理的权重名称为name，如果这个权重在stacked_params_mapping有记录才对它进行融合；
+    - param = params_dict[name]：获取当前模块中对应的目标参数 param，随后需要将来自权重文件的 loaded_weight 加载到该 param 中；
+    - weight_loader(param, loaded_weight, shard_id)，正式执行权重加载。param 是目标位置，loaded_weight 来自权重文件，shard_id 表示分片标识，用于指示当前权重属于融合前的哪一个子算子（如 'q'、'k' 或 'v'）。在 weight_loader 内部，会根据 shard_id 确定该权重在融合后算子中的写入位置，例如原 q_proj 的权重应写入融合算子的哪一段，k_proj 和 v_proj 各自对应的区域也由 shard_id 决定。
+      param_data[shard_offset:shard_offset + shared_size] = loaded_weight[start_idx:start_idx + shared_size]，这里的赋值操作中，shared_size 表示 QKV 中某一个分支（如 Q、K 或 V）的权重大小，shard_offset 表示该权重在融合后的参数张量中写入的起始位置。
+      在确定了输入权重的加载范围（start_idx 到 start_idx + shared_size）和输出位置（shard_offset 到 shard_offset + shared_size）后，即可执行从 CPU 到 GPU 的权重拷贝。
+self.num_kv_heads = divide(self.total_num_kv_heads, tp_size)
+...
+...
+...
+shard_offset = 根据qkv的不同而不同
+shard_size = 根据qkv的不同而不同
+
+shard_id = self.tp_rank
+start_idx = shard_id * shard_size
+      这里的shard_offset表示在目标张量 param_data（融合后的大参数）里，从哪里开始写（主要由 融合布局 决定：Q 写到 [Q|K|V] 的哪一段；即 q→0，k→Q段后，v→Q+K段后）。在 QKV 里，shard_size对应某一个分支（Q 或 K 或 V）在当前 TP rank 上应该拥有的那段宽度。
+暂时无法在飞书文档外展示此内容
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        stacked_params_mapping = [
+            # (param_name, shard_name, shard_id)
+            ("qkv_proj", "q_proj", "q"),
+            ("qkv_proj", "k_proj", "k"),
+            ("qkv_proj", "v_proj", "v"),
+            ("gate_up_proj", "gate_proj", 0),
+            ("gate_up_proj", "up_proj", 1),
+        ]
+        params_dict = dict(self.named_parameters(remove_duplicate=False))
+        loaded_params: set[str] = set()
+        for name, loaded_weight in weights:
+            if "rotary_emb.inv_freq" in name:
+                continue
+            for (param_name, weight_name, shard_id) in stacked_params_mapping:
+                # 如果是融合后的算子
+                if weight_name not in name:
+                    continue
+                name = name.replace(weight_name, param_name)
+                # Skip loading extra bias for GPTQ models.
+                if name.endswith(".bias") and name not in params_dict:
+                    continue
+                if is_pp_missing_parameter(name, self):
+                    continue
+                if name.endswith("scale"):
+                    # Remapping the name of FP8 kv-scale.
+                    name = maybe_remap_kv_scale_name(name, params_dict)
+                    if name is None:
+                        continue
+                # 确定要写入的位置
+                param = params_dict[name]
+                weight_loader = getattr(param, "weight_loader",
+                                        default_weight_loader)
+                if weight_loader == default_weight_loader:
+                    weight_loader(param, loaded_weight)
+                else:
+                    # 加载融合算子
+                    weight_loader(param, loaded_weight, shard_id)
+                break
+自定义模型权重加载函数
+我们在之前的让vLLM新支持了一个模型，为了让这个模型能够正确的从huggingface的safetensor格式的模型中被加载，所以我们需要为MLPModel重写一个load_weights以自定义模型权重的加载流程。
+def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[st
+    found_params = set()
+    for name, loaded_weight in weights:
+        if name == "fc1.weight":
+            param = self.model.fc1.weight
+            set_weight_attrs(loaded_weight, {"param_name": "model.fc1.weight"
+            default_weight_loader(param, loaded_weight)
+            name = "model." + name
+            found_params.add(name)
+        
+        ...
+        ...
+    return found_params
+写 load_weights 方法时需要注意，对已处理的权重需通过 found_params 进行记录，并在最后将其返回。对于普通的权重，由于我们的模型未使用融合权重，因此只需调用 default_weight_loader，即可将权重文件中的 loaded_weight 拷贝到目标参数 param 中，该过程为跨设备拷贝。default_weight_loader 仅包含一行核心代码：param.data.copy_(loaded_weight)。
+另外，这里返回模型中所有已加载算子的名称，是因为调用方需要进行校验，以确保该模型中所有算子的权重都已被正确加载。
+总结
+vLLM模型加载流程始于ModelRunner.load_model，通过model_loader.load_model实例化模型架构并加载权重。
+1. 首先，initialize_model根据ModelConfig从ModelRegistry中查找并实例化对应模型类；
+2. 注册表通过_VLLM_MODELS管理支持的模型，新增模型需在此注册。
+3. 随后，load_weights遍历权重文件（如safetensors），利用生成器逐层加载，AutoWeightsLoader调度各子模块的load_weights方法。
+4. 对于融合算子（如Qwen的qkv_proj），通过stacked_params_mapping将多个权重合并，并按TP分片写入指定位置。
+5. 自定义模型如果需要实现load_weights，可以使用默认的权重加载方式default_weight_loader，该方法会返回已加载参数名以供校验，确保所有参数正确加载。

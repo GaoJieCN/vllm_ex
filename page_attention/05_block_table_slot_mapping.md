@@ -97,16 +97,16 @@ slot_mapping.gpu     :  shape [max_num_batched_tokens]                int64
 
 ```
                               ↓ 列：max_num_blocks_per_req = 5
-  block_table.cpu  / .gpu     ──────────────────────────────────
-  shape [4, 5] int32          row 0  │ 17 │ 23 │  0 │  0 │  0 │   ← 请求 0 用了 2 个 block
-                              row 1  │ 41 │ 12 │ 88 │  0 │  0 │   ← 请求 1 用了 3 个 block
-  ↑ 行：每行一条请求           row 2  │  9 │  0 │  0 │  0 │  0 │   ← 请求 2 用了 1 个 block
-    max_num_reqs = 4          row 3  │  0 │  0 │  0 │  0 │  0 │   ← 这一行未使用
+  block_table.cpu/.gpu   ────────────────────────────────
+  shape [4, 5] int32     row 0  │ 17 │ 23 │  0 │  0 │  0 │   ← 请求 0 用了 2 个 block
+                         row 1  │ 41 │ 12 │ 88 │  0 │  0 │   ← 请求 1 用了 3 个 block
+  ↑ 行：每行一条请求        row 2  │  9 │  0 │  0 │  0 │  0 │   ← 请求 2 用了 1 个 block
+    max_num_reqs = 4     row 3  │  0 │  0 │  0 │  0 │  0 │   ← 这一行未使用
 
-  num_blocks_per_row (CPU)   [ 2, 3, 1, 0 ]                       ← 每行有效列数
+  num_blocks_per_row(CPU)   [ 2, 3, 1, 0 ]                       ← 每行有效列数
 
-  slot_mapping.cpu / .gpu    [ s0, s1, s2, s3, s4, s5, s6, s7, ?, ?, ?, ? ]
-  shape [12] int64            ↑ 本次 step 实际有 8 个 token，后面 4 个是 PAD（值 = -1）
+  slot_mapping.cpu/.gpu    [ s0, s1, s2, s3, s4, s5, s6, s7, ?, ?, ?, ? ]
+  shape [12] int64          ↑ 本次 step 实际有 8 个 token，后面 4 个是 PAD（值 = -1）
 ```
 
 几个要点：

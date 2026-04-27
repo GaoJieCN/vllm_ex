@@ -37,6 +37,7 @@
 | **4.3.3** | `free_blocks` | **释放 block**：引用计数归零的真正回到 free 链表尾部，否则只减计数 |
 | **4.3.4** | `cache_full_blocks` | **block 装满后登记到哈希表**：算链式哈希、写入 `cached_block_hash_to_block` |
 | **4.4** | `KVCacheManager` | 调度器（Scheduler）看到的"内存管理器"上层接口；调用栈在调度循环里的位置图 |
+| **4.4 插曲** | `KVCacheCoordinator` | KV cache group 是什么、为什么会有多 group、coordinator 的四类聚合规则（求和 / 分发 / 取最短 / 逐组转发） |
 | **4.4.1** | `get_computed_blocks` | 给一条新请求查最长前缀缓存命中（前缀缓存的入口） |
 | **4.4.2** | `allocate_slots` | 真正分配槽位：算需要多少新 block，不够就让 Scheduler 触发抢占；够就 touch + 分配 + 缓存 |
 | **4.4.3** | `free` | 请求结束/被抢占时回收 block；**把 block_table 反序后再回收**这一步是"prefix-aware LRU"的关键 |
@@ -49,6 +50,7 @@
 - [ ] `null_block`（占位 block）是怎么来的？为什么 `is_null` 检查到处都要写？
 - [ ] 为什么 `free` 时要把 block_table 反过来？这跟 LRU 有什么关系？
 - [ ] 链式哈希为什么能让"前 N 个 token 一致 → 前 N 个 block hash 一致"？
+- [ ] 什么模型会出现多个 KV cache group？coordinator 在多 group 下查最长前缀时为什么要"取最短"？
 
 > 本章里出现的 "block" **全都是指 KV block（KV cache 的一页）**，不是 CUDA 的 thread block（CUDA 线程块）。两者的区别参见 `名词解释.md` 的"thread block"和"KV block"两条。
 >
@@ -63,22 +65,22 @@
 ```113:131:vllm/vllm/v1/core/kv_cache_utils.py
 @dataclass(slots=True)
 class KVCacheBlock:
-    """KV-cache block metadata."""
+    """KV-cache 单个 block 的元数据。"""
 
-    # Block ID, ranging from 0 to num_gpu_blocks - 1.
+    # 物理 block 的全局编号，范围 [0, num_gpu_blocks)
     block_id: int
-    # Reference count.
+    # 引用计数：当前有几条请求正在使用这个 block
     ref_cnt: int = 0
-    # The hash key (block hash + group id) of the block, only available
-    # when the block is full and cached.
+    # block 的内容哈希键（block hash + group id）；
+    # 仅当 block 装满并被加入前缀缓存时才有值
     _block_hash: BlockHashWithGroupId | None = None
 
-    # Used to construct a doubly linked list for free blocks.
-    # These two attributes should only be manipulated by FreeKVCacheBlockQueue.
+    # 用于把 free block 串成双向链表的前驱/后继指针。
+    # 这两个字段只允许 FreeKVCacheBlockQueue 修改。
     prev_free_block: "KVCacheBlock | None" = None
     next_free_block: "KVCacheBlock | None" = None
 
-    # Whether the block is a null block that should never be cached.
+    # 是否是占位 block；占位 block 永远不会被分配，也不会被缓存
     is_null: bool = False
 ```
 
@@ -96,6 +98,21 @@ class KVCacheBlock:
 
 > 类比：`KVCacheBlock` 之于 PagedAttention，约等于 OS 里的 `struct page` 之于物理内存管理 —— 一个固定 id、一个引用计数、几个链表指针，仅此而已。
 
+**例子：同一个 `KVCacheBlock(block_id=7)` 在生命周期里的几种状态**
+
+假设引擎刚启动，所有 block 串在 free queue 里。后面跟随请求 A（prompt 完全填满 #7）和请求 B（命中 #7 的前缀）走一遍：
+
+| 时刻 | 发生了什么 | `block_id` | `ref_cnt` | `_block_hash` | `prev/next_free_block` | `is_null` |
+|------|------------|-----------|-----------|---------------|------------------------|-----------|
+| 启动后 | 在 free queue 里排队，等被分配 | 7 | 0 | `None` | 链上前后两个 block 节点 | `False` |
+| A 拿走 #7，正在写 KV（还没满） | 已分配，可写 | 7 | 1 | `None` | 都是 `None`（不在链上） | `False` |
+| A 把 #7 写满 → `cache_full_blocks` | 装满后登记到哈希表 | 7 | 1 | `BlockHashWithGroupId(0xabcd, group=0)` | 都是 `None` | `False` |
+| A 完成 → `free_blocks` | ref_cnt 归零，重新挂回 free queue 队尾 | 7 | 0 | `0xabcd`（**仍在！**） | 链上前后两个 block 节点 | `False` |
+| B 命中前缀 → `touch` | 从链上摘出来，复活 | 7 | 1 | `0xabcd` | 都是 `None` | `False` |
+| 真正的占位 block（始终是 `block_id=0`） | 永远不参与分配 | 0 | 不维护 | `None` | 都是 `None` | `True` |
+
+注意倒数第二行：**block 已经回到 free queue（`prev/next` 又有值），但 `_block_hash` 仍然保留**——这就是 4.3 节会反复强调的"FREE & CACHED 双挂状态"。
+
 ---
 
 ## 4.2 `FreeKVCacheBlockQueue`：双向链表 free pool
@@ -108,13 +125,11 @@ vLLM 不用 `collections.deque`，而是手写一个 free queue，原因写在�
 
 ```162:178:vllm/vllm/v1/core/kv_cache_utils.py
 class FreeKVCacheBlockQueue:
-    """This class organizes a list of KVCacheBlock objects to a doubly linked
-    list of free blocks. We implement this class instead of using Python
-    builtin deque to support removing a block in the middle of the queue
-    in O(1) time. To close the performance gap to the builtin deque which is
-    implemented in C++, this class does not allocate any Python objects when
-    manipulating the linked list. Instead, this class manipulates the
-    prev_free_block and next_free_block attributes of the given blocks.
+    """把若干个 KVCacheBlock 对象组织成一条双向链表形态的 free block 队列。
+    之所以手写这个类而不是直接用 Python 内置的 deque，是因为我们需要支持
+    O(1) 时间从队列中间删除某个 block。为了进一步缩小与 C++ 实现的内置
+    deque 之间的性能差距，本类在操作链表时不分配任何 Python 对象，而是
+    直接在传入 block 的 prev_free_block / next_free_block 字段上做指针腾挪。
     ...
 ```
 
@@ -144,19 +159,19 @@ prefix cache 命中 `#9` 时，`remove(#9)` 做的就是把 `#3 ⇄ #12` 直接�
         first_block: KVCacheBlock = self.fake_free_list_head.next_free_block
 
         if first_block.next_free_block is None:
-            # This should not happen if the block is from the free list.
-            # It indicates a bug in the caller's logic.
+            # 如果 block 来自合法的 free list，这种情况不应该发生
+            # 一旦出现说明调用方逻辑有 bug
             raise RuntimeError(
                 "Invalid block found in popleft() "
                 "which doesn't have a valid next_free_block"
             )
 
-        # Connect fake_head and the next block of first_block (i.e. second block
-        # or fake tail).
+        # 把 fake_head 与 first_block 的下一个 block（第二个 block
+        # 或者 fake_tail）连起来
         self.fake_free_list_head.next_free_block = first_block.next_free_block
         first_block.next_free_block.prev_free_block = self.fake_free_list_head
 
-        # Remove the block from the linked list.
+        # 把 first_block 从链表中彻底摘出来
         first_block.prev_free_block = first_block.next_free_block = None
 
         self.num_free_blocks -= 1
@@ -164,6 +179,47 @@ prefix cache 命中 `#9` 时，`remove(#9)` 做的就是把 `#3 ⇄ #12` 直接�
 ```
 
 朴素的链表操作而已，关键在于 **整个 vLLM 调度的"分配一个 block"** 这件事最终就是把一个 KVCacheBlock 对象从这个链表的头摘下来。
+
+**例子：跟踪一次完整的 free queue 操作序列**
+
+设 `num_gpu_blocks = 6`（block 0~5），引擎启动后 block 0 立刻被拿走当 null block。下面跟着 4 个事件走：
+
+```
+t=0  初始：所有 block 都串在 free queue 里（按 id 升序）
+     fake_head ⇄ #0 ⇄ #1 ⇄ #2 ⇄ #3 ⇄ #4 ⇄ #5 ⇄ fake_tail
+     num_free_blocks = 6
+
+t=1  BlockPool 构造时立刻 popleft() 拿走 #0 当 null block
+     fake_head ⇄ #1 ⇄ #2 ⇄ #3 ⇄ #4 ⇄ #5 ⇄ fake_tail
+     num_free_blocks = 5
+     #0: prev=None, next=None, is_null=True   ← 永远不会再回来
+
+t=2  请求 A 来了，需要 2 个新 block → popleft_n(2) 拿走 #1、#2
+     fake_head ⇄ #3 ⇄ #4 ⇄ #5 ⇄ fake_tail
+     num_free_blocks = 3
+     #1: ref_cnt=1, prev=None, next=None
+     #2: ref_cnt=1, prev=None, next=None
+
+t=3  请求 B 来了，前缀命中已经在哈希表里的 #4
+     touch(#4) → free_queue.remove(#4)：把 #4 从链表中间摘出来
+     做的事：把 #3.next 和 #5.prev 直接对接
+     fake_head ⇄ #3 ⇄ #5 ⇄ fake_tail
+     num_free_blocks = 2
+     #4: ref_cnt=1, prev=None, next=None
+
+t=4  请求 A 完成 → free_blocks([#2, #1])
+     （注意：调用方按 reversed 顺序传，#2 在前）
+     #2.ref_cnt: 1→0；#1.ref_cnt: 1→0
+     append_n([#2, #1]) 把它们挂到队尾：
+     fake_head ⇄ #3 ⇄ #5 ⇄ #2 ⇄ #1 ⇄ fake_tail
+     num_free_blocks = 4
+
+     ★ 注意此时队头是 #3（启动后没人动过的最旧 block），
+       #1、#2 排在最尾——它们的内容是 A 的私有 KV，价值最低，
+       下一次 popleft 会从 #3 开始，最后才轮到 #1、#2 被覆盖 ★
+```
+
+可以看到这个数据结构同时支持三种 O(1) 操作：队头出（`popleft`）、队尾入（`append_n`）、中间删（`remove`）。指针腾挪几下就完成，不分配任何 Python 对象，这正是 4.2 节开头说的"避开 GC 开销"在跑热路径时的实际收益。
 
 ---
 
@@ -179,12 +235,12 @@ prefix cache 命中 `#9` 时，`remove(#9)` 做的就是把 `#3 ⇄ #12` 直接�
    │ blocks: [KVCacheBlock(0), KVCacheBlock(1), ...]           │  ← 全体物理 block 数组（下标=block_id）
    │                                                           │
    │ free_block_queue: FreeKVCacheBlockQueue                   │  ← 4.2 节那个双向链表
-   │   状态：ref_cnt==0 的 block 都串在这里                    │
+   │   状态：ref_cnt==0 的 block 都串在这里                       │
    │                                                           │
    │ cached_block_hash_to_block: { block_hash → KVCacheBlock } │  ← prefix caching 的哈希表
-   │   状态：所有"装满且算过 hash"的 block 都在这里查得到      │
+   │   状态：所有"装满且算过 hash"的 block 都在这里查得到            │
    │                                                           │
-   │ null_block: 指向 blocks[0]，is_null=True                  │  ← 占位用，永不参与分配/缓存
+   │ null_block: 指向 blocks[0]，is_null=True                   │  ← 占位用，永不参与分配/缓存
    └───────────────────────────────────────────────────────────┘
 ```
 
@@ -197,21 +253,20 @@ prefix cache 命中 `#9` 时，`remove(#9)` 做的就是把 `#3 ⇄ #12` 直接�
         self.num_gpu_blocks = num_gpu_blocks
         self.enable_caching = enable_caching
         self.hash_block_size = hash_block_size
-        # All kv-cache blocks.
+        # 全部 KV cache 物理 block
         self.blocks: list[KVCacheBlock] = [
             KVCacheBlock(idx) for idx in range(num_gpu_blocks)
         ]
-        # Free block queue that constructs and manipulates a doubly linked
-        # list of free blocks (including eviction candidates when caching is
-        # enabled).
+        # free block 双向链表（开启缓存时，链表里同时也包含
+        # 那些等着被 evict 的候选 block）
         self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
 
-        # Cache for block lookup
+        # 前缀缓存查找表：block_hash → KVCacheBlock
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
 
-        # To represent a placeholder block with block_id=0.
-        # The ref_cnt of null_block is not maintained, needs special care to
-        # avoid freeing it.
+        # 把 block_id=0 这个 block 拎出来作为占位 block。
+        # null_block 的 ref_cnt 不维护，相关代码需要特别小心，
+        # 不能把它再 free 回 free queue。
         self.null_block = self.free_block_queue.popleft()
         self.null_block.is_null = True
 ```
@@ -227,22 +282,22 @@ prefix cache 命中 `#9` 时，`remove(#9)` 做的就是把 `#3 ⇄ #12` 直接�
 
 ```322:352:vllm/vllm/v1/core/block_pool.py
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
-        """Get new blocks from the free block pool.
+        """从 free block pool 中分配新 block。
 
-        Note that we do not check block cache in this function.
+        注意：本函数不查前缀缓存。
 
-        Args:
-            num_blocks: The number of blocks to allocate.
+        参数:
+            num_blocks: 需要分配的 block 数量。
 
-        Returns:
-            A list of new block.
+        返回:
+            分配出的新 block 列表。
         """
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 
-        # In order to only iterate the list once, we duplicated code a bit
+        # 为了只遍历一次列表，下面两支稍微做了点代码重复
         if self.enable_caching:
             for block in ret:
                 self._maybe_evict_cached_block(block)
@@ -270,14 +325,55 @@ prefix cache 命中 `#9` 时，`remove(#9)` 做的就是把 `#3 ⇄ #12` 直接�
 注意 `popleft_n`（从队头一批 pop）是 LRU 的：**最早被释放的 block 优先被复用**，因为它最有可能已经"够旧"，里面的 prefix 几乎不会被新请求命中了。
 **这就是"延迟 evict"的妙处：一个 block 在 ref_cnt 归零后并不会立刻清空内容，而是先躺在 free queue 里 + cached_block_hash_to_block 里两边挂着，谁先来谁就赢 ——** 有新请求 prefix 命中它，它就被 `touch()` 拉回去（4.3.2）；没人命中、轮到它被 pop 来分配新内容时，才真正 evict（这一步）。
 
+**例子：一次 `get_new_blocks(2)` 同时遇到"空白 block"和"带旧 hash 的 block"**
+
+设此刻 free queue 队头是这样：
+
+```
+fake_head ⇄ #3 (空白, hash=None) ⇄ #7 (旧 hash=0xabcd) ⇄ #11 ⇄ ... ⇄ fake_tail
+cached_block_hash_to_block = { 0xabcd → #7,  0xef01 → #15,  ... }
+```
+
+请求 C 调 `get_new_blocks(2)`，开了 prefix caching。逐步发生：
+
+```
+① popleft_n(2) → 拿到 [#3, #7]
+   链表变成: fake_head ⇄ #11 ⇄ ... ⇄ fake_tail
+
+② 进入 if self.enable_caching 分支，逐个处理：
+
+   block = #3：
+     _maybe_evict_cached_block(#3)
+       → #3._block_hash 是 None，没东西好删，直接返回
+     assert #3.ref_cnt == 0  ✔
+     #3.ref_cnt = 1                    ← 分配给 C
+
+   block = #7：
+     _maybe_evict_cached_block(#7)
+       → #7._block_hash = 0xabcd（不是 None）
+       → cached_block_hash_to_block.pop(0xabcd)   ★ evict 第 1 步：从哈希表删
+       → #7.reset_hash()  ⇒ #7._block_hash = None ★ evict 第 2 步：清自己 hash
+     assert #7.ref_cnt == 0  ✔
+     #7.ref_cnt = 1                    ← 分配给 C
+
+③ 返回 [#3, #7]，C 的 block_table 末尾追加这两个
+
+④ cached_block_hash_to_block 现在变成: { 0xef01 → #15, ... }
+   ★ 旧 hash 0xabcd 彻底消失，以后再没人能命中那段 prefix ★
+```
+
+关键点：**只有真正要被覆盖的那一刻才动哈希表**，前面 ref_cnt 归零进 free queue 时压根没碰它——所以 #7 一直保留着"被命中复用"的可能性，直到这一刻为止。
+
+如果在第 ① 步之前另有一条请求 D 的前缀命中了 0xabcd，`touch(#7)` 会先把 #7 从队列中间摘出来，C 就拿不到 #7 了，而是拿到 #11 当第二个 block——这就是"谁先来谁就赢"。
+
 ### 4.3.2 命中 prefix cache：`get_cached_block` + `touch`
 
 ```184:209:vllm/vllm/v1/core/block_pool.py
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock] | None:
-        """Get the cached block by the block hash for each group in
-        `kv_cache_group_ids`, or None if cache miss for any group.
+        """根据 block_hash，在 `kv_cache_group_ids` 里的每个 group
+        中分别查对应的缓存 block；只要任何一个 group 未命中，就返回 None。
         ...
         """
         cached_blocks = []
@@ -298,14 +394,14 @@ prefix cache 命中 `#9` 时，`remove(#9)` 做的就是把 `#3 ⇄ #12` 直接�
 
 ```391:406:vllm/vllm/v1/core/block_pool.py
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
-        """Touch a block increases its reference count by 1, and may remove
-        the block from the free queue. This is used when a block is hit by
-        another request with the same prefix.
+        """touch 一个 block 会让它的引用计数 +1，并可能将其从
+        free queue 中摘出来。本函数用于：当有新请求的前缀命中了
+        某个已存在的 block 时调用。
         ...
         """
         for block in blocks:
-            # ref_cnt=0 means this block is in the free list (i.e. eviction
-            # candidate), so remove it.
+            # ref_cnt==0 说明这个 block 当前躺在 free list 里
+            # （也就是 evict 候选），先把它从链表中摘出来
             if block.ref_cnt == 0 and not block.is_null:
                 self.free_block_queue.remove(block)
             block.ref_cnt += 1
@@ -324,14 +420,13 @@ prefix cache 命中 `#9` 时，`remove(#9)` 做的就是把 `#3 ⇄ #12` 直接�
 
 ```408:422:vllm/vllm/v1/core/block_pool.py
     def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
-        """Free a list of blocks. The blocks should be ordered by their
-        eviction priority, where the first block will be evicted first.
+        """释放一组 block。传入的 block 必须按 evict 优先级排好序，
+        排在最前的 block 会被最先 evict。
 
-        Args:
-            ordered_blocks: A list of blocks to free ordered by their eviction
-                priority.
+        参数:
+            ordered_blocks: 待释放的 block 列表，按 evict 优先级排序。
         """
-        # Materialize the iterable to allow multiple passes.
+        # 物化成 list，方便后面多次遍历
         blocks_list = list(ordered_blocks)
         for block in blocks_list:
             block.ref_cnt -= 1
@@ -362,7 +457,7 @@ prefix cache 命中 `#9` 时，`remove(#9)` 做的就是把 `#3 ⇄ #12` 直接�
         block_size: int,
         kv_cache_group_id: int,
     ) -> None:
-        """Cache a list of full blocks for prefix caching.
+        """把若干个已装满的 block 加入前缀缓存。
         ...
         """
         if num_cached_blocks >= num_full_blocks:
@@ -373,15 +468,15 @@ prefix cache 命中 `#9` 时，`remove(#9)` 做的就是把 `#3 ⇄ #12` 直接�
         new_block_hashes = block_hashes[num_cached_blocks:]
         ...
         for i, blk in enumerate(new_full_blocks):
-            # Some blocks may be null blocks when enabling sparse attention like
-            # sliding window attention, or Mamba models with prefix-caching in
-            # align mode. We skip null blocks here.
+            # 在某些稀疏注意力（如 sliding window attention）
+            # 或 Mamba 模型 align 模式下开启前缀缓存时，
+            # 部分 block 可能是 null_block。这里直接跳过。
             if blk.is_null:
                 continue
             assert blk.block_hash is None
             block_hash = new_block_hashes[i]
 
-            # Update and added the full block to the cache.
+            # 把这个已装满的 block 登记到前缀缓存哈希表里
             block_hash_with_group_id = make_block_hash_with_group_id(
                 block_hash, kv_cache_group_id
             )
@@ -400,6 +495,56 @@ hash(block_k) = H( hash(block_{k-1}), token_ids[k*block_size : (k+1)*block_size]
 ```
 
 每一个 block 的 hash 都"包含了它前面所有 token"的信息（这就是"链式"的含义，跟区块链/Merkle 链同思路）。所以**前缀匹配是天然的**：只要两条 prompt 前 N 个 token 完全相同，他们前 N 个 block 的 hash 就一定逐一对应相等，第 2 条请求查表能一路命中前 N 个 block，直接复用。
+
+**例子：两条 prompt 共享 system prompt 时哈希链怎么走**
+
+设 `block_size = 4`（实际默认 16，这里为了画得下故意调小）。两条请求的 token 序列：
+
+```
+请求 A: ["你","是","一个","助手", "请","写","首","诗", "关于","春天","。"]   (11 tokens)
+请求 B: ["你","是","一个","助手", "请","写","首","诗", "关于","秋天","。"]   (11 tokens)
+                ↑前 8 个 token 完全相同↑    ↑第 9 个开始才分叉
+```
+
+按 `block_size=4` 切块算链式哈希：
+
+```
+A 装满 block_0 时（覆盖 token 0~3 = "你/是/一个/助手"）:
+  hash_A0 = H( NONE_HASH, ("你","是","一个","助手") ) = 0xAAAA
+
+A 装满 block_1 时（覆盖 token 4~7 = "请/写/首/诗"）:
+  hash_A1 = H( 0xAAAA,    ("请","写","首","诗")     ) = 0xBBBB
+
+A 的 block_2 只装到 token 10，没满 → 不算 hash，不进表
+
+cached_block_hash_to_block 现在 = { 0xAAAA → A.block_0,  0xBBBB → A.block_1 }
+```
+
+请求 B 来了，调度器先把 B 的 prompt 同样按 block 切：
+
+```
+B 算 block_0 的 hash:
+  hash_B0 = H( NONE_HASH, ("你","是","一个","助手") ) = 0xAAAA   ← 与 A 一致！
+  → cached_block_hash_to_block.get(0xAAAA) 命中 A.block_0  ✔
+
+B 算 block_1 的 hash:
+  hash_B1 = H( 0xAAAA,    ("请","写","首","诗")     ) = 0xBBBB   ← 也一致！
+  → 命中 A.block_1  ✔
+
+B 算 block_2 的 hash:
+  hash_B2 = H( 0xBBBB,    ("关于","秋天","。", PAD) ) = 0xDDDD   ← 与 A 那一段不同
+  → 即便巧合 B 这一段 token 跟 A 一致也无所谓——hash 链已经走到这里，
+     不可能撞到 A 的任何 hash（A 的 block_2 根本没装满，没有 hash）
+  → miss，B 自己分配新 block 来装
+```
+
+最终：
+
+- B 的 block_table = `[A.block_0, A.block_1, B 新分配的 block_2]`，**前 8 个 token 的 KV 完全复用 A 的**，B 只需要 prefill 后 3 个 token；
+- A.block_0、A.block_1 的 ref_cnt 各 +1（变成 2），它们既被 A 持有也被 B 持有；
+- A 完成后 A.block_0/1 的 ref_cnt 减回 1，B 完成后才归零回 free queue。
+
+可以看到链式哈希的关键性质：**在第 9 个 token 处（"春天" vs "秋天"）才真正开始不同，而那个 token 落在 block_2，所以前两个 block 的哈希一定相等，前 8 个 token 必然命中**——前缀对齐到 block 边界这件事完全是哈希链结构天然带来的，不需要额外比较 token。
 
 ---
 
@@ -442,22 +587,83 @@ hash(block_k) = H( hash(block_{k-1}), token_ids[k*block_size : (k+1)*block_size]
 ```
 
 > 名词速通：**"committed prefix"**（已 commit 的前缀）= 已经被算过 K/V 并写到 KV cache、且 block 已经满的那部分 token；**"preempt"**（抢占）= 显存吃紧时，调度器把某条优先级低的请求暂时踢出去（其 KV cache 释放或 swap 到 CPU）让位给新请求。
->
-> KVCacheManager 内部还有一层叫 **`coordinator`** 的对象（`KVCacheCoordinator`）。它存在的原因是 vLLM 支持"多种 KV cache group 同时运行"（比如同时有 self-attention 层和 cross-attention 层、或不同 sliding window 的层），每个 group 都需要自己一份 block_table 和管理逻辑。`coordinator` 就是把"对所有 group 的同样操作"打包，让上层 `KVCacheManager` 不用关心 group 数量。下面读代码时把它当成"BlockPool 的批量包装"理解就行。
+
+注意上面图里出现了一个新角色 `coordinator`（也就是 `KVCacheCoordinator`）。后面三节代码里会反复看到 `self.coordinator.xxx(...)`，所以在 4.4.1 之前先开个小插曲把它讲清楚。
+
+### 插曲：KV cache group 与 coordinator
+
+`coordinator` 来自 `vllm/v1/core/kv_cache_coordinator.py`，夹在 `KVCacheManager` 和底层的 `BlockPool` / `SingleTypeKVCacheManager` 之间。它的存在是为了应付一类特殊模型——**一个模型里同时跑好几种结构不同的 KV cache**。
+
+#### 什么叫一个 "KV cache group"？
+
+**一个 group = 一种结构相同、可以共用一个 BlockPool 管理的 KV cache**。绝大多数模型只有一个 group，但在以下场景里会出现多 group：
+
+| 多 group 场景 | 来源 |
+|---------------|------|
+| **encoder-decoder 模型**（T5、BART） | self-attention 一份 KV、cross-attention 一份 KV——两个 group |
+| **混合架构模型**（Gemma 2、部分 Llama 变种） | 全注意力层一组、滑窗注意力层另一组——两个 group |
+| **多种 sliding window 大小并存** | 4k 窗口、8k 窗口各一组 |
+| **混合 Mamba + Transformer**（Jamba） | Transformer 层一组 KV、Mamba 层一组 SSM state |
+| **纯 Llama / Qwen / DeepSeek**（最常见） | 只有一种 self-attention KV——**只有 1 个 group**，是退化情形 |
+
+每个 group **各自拥有一份**：
+
+- `BlockPool`（独立的物理 block 池）
+- `SingleTypeKVCacheManager`（专门管这一种 cache 的分配/释放）
+- 每条请求在这个 group 里独立的一份 `block_table`（逻辑 block → 物理 block 映射）
+
+> "single type" 是源码里 `SingleTypeKVCacheManager` 的命名来源——"只针对一种 KV cache 类型"。它和 "group" 在本章语境下是同一回事，只是从两个角度起的名字。
+
+#### coordinator 到底在协调什么？
+
+Scheduler 不想关心模型有几个 group，它就想说**"给请求 A 加 5 个 token 的位置"**。`KVCacheCoordinator` 替它把同一条命令**按组分发**给每个 `SingleTypeKVCacheManager`，再把回来的结果**聚合**成一个统一回答。不同操作的聚合规则不一样：
+
+| coordinator 方法 | 聚合规则 | 含义 |
+|-----------------|----------|------|
+| `get_num_blocks_to_allocate` | **求和** | 所有 group 各需多少新 block，加起来才知道 free pool 够不够 |
+| `allocate_new_blocks` | **分发** | 每个 group 各自从自己的 BlockPool 拿 block，结果按 group 分桶返回 |
+| `find_longest_cache_hit` | **取最短**（取交集） | 必须 **所有 group 同时命中** 才算真命中 |
+| `free` | **逐组转发** | 把请求在每个 group 占的 block 各自反序释放 |
+
+第三条特别关键：**前缀命中必须按"最短的那个 group"对齐**。设想 self-attn 能命中 8 个 token、cross-attn 只能命中 4 个，那 prefill 时第 5~8 个 token 仍然要算 cross-attn 的 K/V，等于没省到底。所以 coordinator 取交集（逐 token 比对每个 group 的命中长度、取最小值），才能保证"被复用的那部分 token 全套 KV 都能跳过重算"。
+
+#### 三层关系一图看清
+
+```
+Scheduler                                  ← 不知道有几个 group
+   │  allocate_slots / get_computed_blocks / free
+   ▼
+KVCacheManager                             ← 暴露给 Scheduler 的统一接口
+   │  把请求转发给 coordinator
+   ▼
+KVCacheCoordinator                         ← 按 group 分发 + 聚合 ★ 本插曲主角 ★
+   │  for group in groups:
+   │      single_managers[group].xxx(...)
+   ▼
+SingleTypeKVCacheManager × N               ← 每个 group 一个
+   │
+   ▼
+BlockPool × N                              ← 每个 group 一个
+```
+
+#### 读后面三节的诀窍
+
+如果你跑的是 Llama / Qwen 这类**单 group 模型**（绝大多数情况），可以直接把 `self.coordinator.xxx(...)` 脑补成 `block_pool.xxx(...)`——语义完全等价，只是多了一层"假装的循环"。只有真去看 T5、Gemma 2 这类多 group 模型的代码时，才需要展开来按上面那张表理解 coordinator 的聚合行为。
 
 ### 4.4.1 `get_computed_blocks`：先看 prefix cache
 
 ```183:223:vllm/vllm/v1/core/kv_cache_manager.py
     def get_computed_blocks(self, request: Request) -> tuple[KVCacheBlocks, int]:
-        """Get the computed (cached) blocks for the request.
-        Note that the computed blocks must be full.
+        """查询本请求可以直接复用的"已算好"（即被缓存的）block。
+        注意：能被复用的 block 必须是已装满的。
         ...
         """
         if not self.enable_caching or request.skip_reading_prefix_cache:
             return self.empty_kv_cache_blocks, 0
 
-        # NOTE: When all tokens hit the cache, we must recompute the last token
-        # to obtain logits. Thus, set max_cache_hit_length to prompt_length - 1.
+        # 注意：如果 prompt 全部命中缓存，必须保留最后一个 token 重算，
+        # 才能拿到 logits 用于采样下一个 token。所以 max_cache_hit_length
+        # 设为 prompt_length - 1。
         ...
         max_cache_hit_length = request.num_tokens - 1
         computed_blocks, num_new_computed_tokens = (
@@ -509,15 +715,15 @@ hash(block_k) = H( hash(block_{k-1}), token_ids[k*block_size : (k+1)*block_size]
         )
 
         if num_blocks_to_allocate > self.block_pool.get_num_free_blocks():
-            # Cannot allocate new blocks
+            # 显存不够，无法分配新 block
             return None
 
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
-            # Append the new computed blocks to the request blocks until now to
-            # avoid the case where the new blocks cannot be allocated.
+            # 先把命中的前缀 block 接到 request 当前的 block 列表中，
+            # 避免出现"前缀已经登记一半，新 block 又分配失败"的中间态
             self.coordinator.allocate_new_computed_blocks(
                 request_id=request.request_id,
                 new_computed_blocks=new_computed_block_list,
@@ -543,18 +749,100 @@ hash(block_k) = H( hash(block_{k-1}), token_ids[k*block_size : (k+1)*block_size]
 
 最终 `allocate_slots` 返回的 `new_blocks` 列表（"这一轮新增到 request 的 block_table 末尾的 block"）就是 Scheduler 拿去写到 worker 端 BlockTable 的输入。
 
+**例子：B 命中前缀 + 不够 block 触发抢占的端到端走查**
+
+仍设 `block_size = 4`，`num_gpu_blocks = 6`（`#0` 是 null block）。继续上一节 4.3.4 的场景：A 已经在跑，占用了 `#1`（满，hash=0xAAAA）+ `#2`（满，hash=0xBBBB）+ `#3`（半满，token 8~10）。哈希表里有 `{0xAAAA→#1, 0xBBBB→#2}`。free queue：
+
+```
+fake_head ⇄ #4 ⇄ #5 ⇄ fake_tail        num_free_blocks = 2
+```
+
+### 场景一：B 来了，prompt 是 11 个 token，前 8 个 token 跟 A 完全相同
+
+```
+[Step 1] Scheduler 调 get_computed_blocks(B)
+   ─ 算 B 的 block_hash 链:
+       B.block_0 hash = 0xAAAA  → 命中 #1
+       B.block_1 hash = 0xBBBB  → 命中 #2
+       B.block_2 hash = 0xDDDD  → miss
+   ─ 注意 max_cache_hit_length = 11 - 1 = 10，但前缀只能命中到 block 边界，
+     所以最多命中 8 个 token（2 个满 block）
+   返回: (computed_blocks=[#1, #2], num_new_computed_tokens=8)
+
+[Step 2] Scheduler 调 allocate_slots(B, n_new_tokens=11-8=3, ...)
+   ─ get_num_blocks_to_allocate:
+       B 一共需要 ceil(11/4) = 3 个 block
+       减去命中的 2 个 → 还需 1 个新 block
+   ─ free_block_queue 当前还有 2 个 block (≥ 1)，够分 ✔
+   ─ allocate_new_computed_blocks([#1, #2]):
+       touch(#1): #1 不在 free queue（A 还在用 ref_cnt=1）→ 不 remove，ref_cnt: 1→2
+       touch(#2): 同上，ref_cnt: 1→2
+       把 #1, #2 接到 B 的 block_table 末尾
+   ─ allocate_new_blocks(...) → get_new_blocks(1)
+       popleft_n(1) 拿到 #4
+       _maybe_evict_cached_block(#4): #4._block_hash 为 None，跳过
+       #4.ref_cnt = 1
+   ─ B 的 block_table = [#1, #2, #4]
+   返回: new_blocks = [#4]
+
+[Step 3] B 跑 prefill（只算后 3 个 token，前 8 个直接读 #1 #2 的 KV）
+         3 个 token 写到 #4 的 slot 0~2，#4 还没满，没算 hash
+
+[结果] 节省了 8 个 token 的 attention 计算，仅多用 1 块新显存
+```
+
+### 场景二：又来了请求 C，但 free queue 只剩 1 个 block 不够分
+
+接着上面，B 已经在跑（#1 #2 ref_cnt=2，#4 ref_cnt=1），free queue 现在是：
+
+```
+fake_head ⇄ #5 ⇄ fake_tail        num_free_blocks = 1
+```
+
+C 是个 20-token 的全新 prompt（无前缀命中）：
+
+```
+[Step 1] get_computed_blocks(C) → ([], 0)，无命中
+
+[Step 2] allocate_slots(C, n_new_tokens=20, ...)
+   ─ get_num_blocks_to_allocate: ceil(20/4) = 5 个新 block
+   ─ free_block_queue 只有 1 个 block (< 5) → 显存不够
+   ─ 返回 None
+
+[Step 3] Scheduler 看到 None 后触发 preempt(B)
+   ─ KVCacheManager.free(B):
+       SingleTypeKVCacheManager.free(B):
+         req_blocks = [#1, #2, #4]
+         ordered_blocks = reversed → [#4, #2, #1]
+         block_pool.free_blocks([#4, #2, #1]):
+           #4.ref_cnt: 1→0；#2.ref_cnt: 2→1（A 还在用，不入队）；
+           #1.ref_cnt: 2→1（同上）
+           append_n([#4]) → 只有 #4 真正回到 free queue
+   ─ free queue 现在: fake_head ⇄ #5 ⇄ #4 ⇄ fake_tail   num_free_blocks = 2
+   ★ 注意：#4 排在 #5 后面（队尾方向），因为它是 reversed 后第一个被 append 的，
+     按 append_n 的实现，排在队尾的"序列尾 block 优先"——下次 popleft 从 #5 开始 ★
+
+[Step 4] B 重新排队，等显存够了再跑 prefill 重算（前缀命中仍可复用 #1 #2）
+
+[Step 5] C 重新调 allocate_slots:
+   仍然只有 2 个 free block (< 5)，C 也不够 → 继续 preempt 别人
+   或：等 A 跑完再分配
+```
+
+这两个场景把 4.4 节的三大动作（`get_computed_blocks` / `allocate_slots` / `free`）串起来了。**`allocate_slots` 返回 `None` 的瞬间就是前缀缓存"省下的显存还不够新请求开销"的临界信号**——Scheduler 收到 `None` 后立刻触发抢占，反向释放某条已 running 请求的 block 来腾地方。
+
 ### 4.4.3 释放：`free`
 
 请求生成结束 / 被抢占时调用：
 
 ```436:444:vllm/vllm/v1/core/kv_cache_manager.py
     def free(self, request: Request) -> None:
-        """Free the blocks allocated for the request.
-        We free the blocks in reverse order so that the tail blocks are evicted
-        first when caching is enabled.
+        """释放分配给该请求的 block。
+        我们按"反向"顺序释放：开启缓存时，序列尾部的 block 会被
+        优先 evict（因为它们最不可能被新请求命中）。
 
-        Args:
-            request: The request to free the blocks.
+        参数:
+            request: 要释放 block 的请求。
         """
         self.coordinator.free(request.request_id)
 ```
@@ -564,16 +852,16 @@ hash(block_k) = H( hash(block_{k-1}), token_ids[k*block_size : (k+1)*block_size]
 ```299:314:vllm/vllm/v1/core/single_type_kv_cache_manager.py
     def free(self, request_id: str) -> None:
         """
-        Free the blocks for the request.
+        释放该请求所占用的 block。
 
-        Args:
-            request_id: The request ID.
+        参数:
+            request_id: 请求 ID。
         """
-        # Default to [] in case a request is freed (aborted) before alloc.
+        # 默认 []：处理"请求还没分配过 block 就被中止"的情况
         req_blocks = self.req_to_blocks.pop(request_id, [])
 
-        # Free blocks in reverse order so that the tail blocks are
-        # freed first.
+        # 反向释放：让序列尾的 block 排在最前面，
+        # 这样它们会先入 free queue 队头，最先被 evict
         ordered_blocks = reversed(req_blocks)
 
         self.block_pool.free_blocks(ordered_blocks)
@@ -600,7 +888,7 @@ free_blocks 的 ordered_blocks 参数:
 
 这就是 vLLM 那个"近似 LRU + prefix-aware"策略的物理实现：**释放方向倒过来、再 append 到尾部**，三行代码完成。
 
-> 为什么是 `SingleTypeKVCacheManager` 而不是直接在 `KVCacheManager` 里？因为 vLLM 现在支持一个模型同时跑多种 KV cache（比如 self-attention 一份、cross-attention 一份、不同 sliding window 各一份）。每一种叫一个"single type"，由 `SingleTypeKVCacheManager` 各自管，`coordinator` 把它们组合起来给上层 `KVCacheManager` 用。本章不深究这层抽象，把 `SingleTypeKVCacheManager.free` 当成"对单一 BlockPool 的 `free_blocks(reversed(...))`"读就行。
+> 复习：为什么 `free` 链路上多出 `SingleTypeKVCacheManager` 这一层？参见 4.4 节那个"插曲：KV cache group 与 coordinator"——每个 KV cache group 各有一个 `SingleTypeKVCacheManager`，`coordinator` 把它们组合起来。单 group 模型下，`SingleTypeKVCacheManager.free` 就等价于"对唯一的 BlockPool 调一次 `free_blocks(reversed(...))`"。
 
 ---
 
@@ -610,21 +898,21 @@ free_blocks 的 ordered_blocks 参数:
 
 ```
                   ┌──────────────┐
-                  │  引擎启动    │
-                  │ blocks 全部  │
-                  │ 串入 free_q  │
+                  │  引擎启动     │
+                  │ blocks 全部   │
+                  │ 串入 free_q   │
                   └──────┬───────┘
                          │ popleft_n
                          ▼
    ┌──────────────────────────────────────────────────────┐
    │           ALLOCATED (ref_cnt ≥ 1)                    │
    │   ┌───────────┐                                      │
-   │   │ 写满前    │─────────────cache_full_blocks───────┐│
-   │   │ (无 hash) │                                     ││
+   │   │ 写满前     │─────────────cache_full_blocks───────┐│
+   │   │ (无 hash)  │                                    ││
    │   └─────┬─────┘                                     ││
    │         │ block 装满 block_size 个 token            ▼│
    │   ┌───────────────────────────────┐                  │
-   │   │ 写满后 (有 hash, 在 cache 表) │                  │
+   │   │ 写满后 (有 hash, 在 cache 表)   │                  │
    │   └───────────────────────────────┘                  │
    └──────┬──────────────────────────────────┬────────────┘
           │ free_blocks                      │ touch（再被命中）
@@ -632,10 +920,10 @@ free_blocks 的 ordered_blocks 参数:
           ▼                                  │
    ┌──────────────────────────────────────┐  │
    │ FREE & CACHED  (ref_cnt == 0)        │  │
-   │   - 在 free_block_queue 里 (排队待覆盖)│ │
-   │   - 在 cached_block_hash_to_block 里 │──┘
-   │     (内容还在，可被命中)              │
-   └──────┬──────────────────────────────-─┘
+   │   - 在 free_block_queue 里 (排队待覆盖)│   │
+   │   - 在 cached_block_hash_to_block 里 │──-┘
+   │     (内容还在，可被命中)               │
+   └──────┬──────────────────────────────┘
           │ 太久没被命中，被 popleft_n 拿出去
           │ → _maybe_evict_cached_block → reset_hash
           ▼
@@ -646,37 +934,37 @@ free_blocks 的 ordered_blocks 参数:
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│   Scheduler (一个调度循环)                                    │
+│   Scheduler (一个调度循环)                                     │
 └──┬──────────────────────────────────────────┬────────────────┘
    │ get_computed_blocks(req)                 │ free(req)
    │ allocate_slots(req, n)                   │
    ▼                                          ▼
 ┌──────────────────────────────────────────────────────────────┐
 │   KVCacheManager  (vllm/v1/core/kv_cache_manager.py)         │
-│   - 暴露给 Scheduler 的"系统调用"层                          │
+│   - 暴露给 Scheduler 的"系统调用"层                             │
 └──────────────────────┬───────────────────────────────────────┘
                        │ 委托
                        ▼
 ┌──────────────────────────────────────────────────────────────┐
-│   KVCacheCoordinator  (跨 KV cache group 的批处理层)         │
+│   KVCacheCoordinator  (跨 KV cache group 的批处理层)           │
 │   ─────────────────────                                      │
-│   逐 group 调 SingleTypeKVCacheManager 然后聚合              │
+│   逐 group 调 SingleTypeKVCacheManager 然后聚合                │
 └──────────────────────┬───────────────────────────────────────┘
                        │ free / allocate / cache_blocks
                        ▼
 ┌──────────────────────────────────────────────────────────────┐
 │   BlockPool   (vllm/v1/core/block_pool.py)                   │
 │   ────────                                                   │
-│   - blocks: list[KVCacheBlock]            （所有物理 block） │
-│   - free_block_queue                      （双向链表 LRU）   │
-│   - cached_block_hash_to_block            （prefix cache）   │
-│   - null_block                            （占位 block）     │
+│   - blocks: list[KVCacheBlock]            （所有物理 block）   │
+│   - free_block_queue                      （双向链表 LRU）     │
+│   - cached_block_hash_to_block            （prefix cache）    │
+│   - null_block                            （占位 block）      │
 └──────────────────────┬───────────────────────────────────────┘
                        │ 操作
                        ▼
 ┌──────────────────────────────────────────────────────────────┐
 │   KVCacheBlock × N    (vllm/v1/core/kv_cache_utils.py)       │
-│   一个 block 的元数据：block_id / ref_cnt / _block_hash /    │
+│   一个 block 的元数据：block_id / ref_cnt / _block_hash /      │
 │   prev_free_block / next_free_block / is_null                │
 └──────────────────────────────────────────────────────────────┘
 ```

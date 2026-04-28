@@ -47,11 +47,14 @@ vLLM 是目前业界跑 大语言模型（Large Language Model，简称 LLM）�
 | 3 | [`03_向量加法.md`](./03_向量加法.md) | 一个最小可运行 Triton 程序的全部要素 |
 | 4 | [`04_softmax.md`](./04_softmax.md) | 第一次见识"内核融合"和"行级归约" |
 | 5 | [`05_矩阵乘法.md`](./05_矩阵乘法.md) | 二维网格、共享维度归约、`tl.dot` |
+| 5.1 | [`05_1_为什么分块能加速.md`](./05_1_为什么分块能加速.md) | 用"仓库 + 厨房"比喻把"分块为什么快几十倍"讲清楚，没有公式负担 |
 | 6 | [`06_flashattention.md`](./06_flashattention.md) | 注意力机制的工程实现：在线 softmax + 分块加载 KV |
+| 6.1 | [`06_1_flashattention详解.md`](./06_1_flashattention详解.md) | 自包含的 FlashAttention 教程：从 transformer 公式起步，无 GPU/Triton 前置，60~90 分钟读透 |
 | 7 | [`07_vllm_中的_triton_算子.md`](./07_vllm_中的_triton_算子.md) | 直接读 vLLM 真实源码：`unified_attention`、`reshape_and_cache_flash`、`_rms_norm_kernel` |
 | 8 | [`08_在_vllm_中添加你自己的_triton_算子.md`](./08_在_vllm_中添加你自己的_triton_算子.md) | **动手实战**：写一个新的 Triton 算子，接进 vLLM 端到端跑通 |
+| 9（附录） | [`09_block_size_和_grid_怎么选.md`](./09_block_size_和_grid_怎么选.md) | `BLOCK_SIZE` / `num_warps` / `grid` / `autotune` 的取值经验与速查表 |
 
-> **建议**：1、2、3、4 章是"必读地基"；不打算读底层 GPU 实现的同学第 5、6 章可以略读、抓主干即可；目标是改造 vLLM 的同学第 7、8 章是重点。
+> **建议**：1、2、3、4 章是"必读地基"；不打算读底层 GPU 实现的同学第 5、6 章可以略读、抓主干即可；目标是改造 vLLM 的同学第 7、8 章是重点。第 9 章是附录，遇到调参问题随时回来翻。
 
 ---
 

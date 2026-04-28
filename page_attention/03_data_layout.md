@@ -505,9 +505,11 @@ V 参与的运算是 `output[h] = Σ_t softmax_logits[t] · V[t, h]`：
 
 ### 5.4 一个更直白的归纳
 
-> K 的 reduce 维太大、一次向量化 load 装不下，必须**串行迭代**才能扫完；为了让"每次迭代时整个 warp 的访问都 coalesced"，就必须把"同一 chunk 不同 t"摆到一起 —— 这就是 `x` 拆出来的原因。
+> **K 的 reduce 维 = `head_size`**（典型值 **128 / 256**，Llama-2-7B 是 128，Llama-2-70B 是 128，GPT-NeoX 是 256）。fp16 下一次向量化 load 只能读 16 byte = `x = 8` 个元素，所以扫完一次 K 的 reduce 维要 `head_size / x = 128/8 = 16` 次（或 256/8 = 32 次）迭代——必须**串行迭代**。为了让"每次迭代时整个 warp 的访问都 coalesced"，就必须把"同一 chunk 不同 t"摆到一起 —— 这就是 `x` 拆出来的原因。
 >
-> V 的 reduce 维（block_size）很小，刚好一次或两次向量化 load 就解决了，**根本不需要迭代**，自然也不需要把 reduce 维拆 chunk。
+> **V 的 reduce 维 = `block_size`**（vLLM 默认 **16**，可配 8 / 16 / 32）。fp16 下 16 个元素 = 32 byte，**一到两次向量化 load 就读完**了，**根本不需要迭代**，自然也不需要把 reduce 维拆 chunk。
+>
+> 一句话对照：**K 要扫 16~32 次，V 只要扫 1~2 次**。这就是 K 多一层 `[head_size/x, block_size, x]` 拆分、V 直接 `[head_size, block_size]` 的根本原因。
 
 > **小总结**：
 >

@@ -1,6 +1,6 @@
 # 第 4 章：第二个 Triton 算子 —— 行级 Softmax
 
-> **本章干什么**：第 3 章的向量加法只看了"一维数据"，本章把维度提升到二维（`(M, N)` 矩阵），并第一次见到"对一行做归约"的操作（求最大值、求和）。读完本章你会理解 Triton 的"内核融合"为什么能比 PyTorch 快 4 倍，并第一次接触到 `triton.next_power_of_2` 和 `num_warps` 这两个调参旋钮。
+> **本章干什么**：第 3 章的向量加法只看了"一维数据"，本章把维度提升到二维（`(M, N)` 矩阵），并第一次见到"对一行做归约"的操作（求最大值、求和）。读完本章你会理解 Triton 的"内核融合"为什么能比 PyTorch 快 4 倍，并第一次接触到 `triton.next_power_of_2` 和 `num_warps` 这两个**调参旋钮**（"旋钮"是一种形象的说法：就像收音机上的旋钮一样，你不需要改动算法逻辑，只要把它们的取值"拧一拧"，kernel 的性能就会发生明显变化——`next_power_of_2` 决定一个 program 一次处理多大的数据块，`num_warps` 决定用多少个 warp / 线程去并行处理这块数据，是 Triton 里最常用的两个性能调节参数）。
 >
 > 本章节内容：
 >
@@ -17,22 +17,22 @@
 
 Softmax 是分类、注意力机制等场景里的核心算子。它把一个任意实数向量转换为"和为 1 的概率分布"：
 
-\[
+$$
 \mathrm{Softmax}(x_i) = \frac{e^{x_i}}{\sum_{j=1}^{n} e^{x_j}}
-\]
+$$
 
-但是 **"直接对原始 \(x_i\) 求 \(e^{x_i}\)"会出问题**：
+但是 **"直接对原始 $x_i$ 求 $e^{x_i}$"会出问题**：
 
-- 如果 \(x_i\) 很大（比如 100），\(e^{100} \approx 2.7\times10^{43}\)，超出 float32 / float16 的最大值，会变成 `inf`。
+- 如果 $x_i$ 很大（比如 100），$e^{100} \approx 2.7\times10^{43}$，超出 float32 / float16 的最大值，会变成 `inf`。
 - 一旦分子或分母里出现 `inf`，整个结果就坏了。
 
 **数值稳定的 Softmax**（也叫 "Safe Softmax"）：
 
-> 利用恒等变换 \(\mathrm{Softmax}(x) = \mathrm{Softmax}(x - c)\)，对任意常数 c 都成立。我们选 \(c = \max_j(x_j)\)，这样减完最大值后，所有 \(x_i - c\) 都是非正数，\(e^{x_i - c}\) 都落在 \([0, 1]\)，绝不会溢出。
+> 利用恒等变换 $\mathrm{Softmax}(x) = \mathrm{Softmax}(x - c)$，对任意常数 c 都成立。我们选 $c = \max_j(x_j)$，这样减完最大值后，所有 $x_i - c$ 都是非正数，$e^{x_i - c}$ 都落在 $[0, 1]$，绝不会溢出。
 
-\[
+$$
 \mathrm{SafeSoftmax}(x_i) = \frac{e^{x_i - m}}{\sum_{j=1}^{n} e^{x_j - m}}, \quad m = \max_j x_j
-\]
+$$
 
 后面整个 LLM 推理 / FlashAttention 的所有数值技巧都建立在这个 trick 之上。
 
@@ -48,10 +48,19 @@ def naive_softmax(x):
     输入：x，shape = (M, N)
     输出：y，对每一行做 softmax
     """
-    x_max = x.max(dim=1)[0]                        # 读 MN，写 M
+    x_max = x.max(dim=1)[0]                        # 读 MN，写 M；x_max 的 shape 是 (M,)
+    # 解释 [:, None]：
+    #   None 在 numpy/torch 里等价于 np.newaxis，作用是"在这一维上插入一个长度为 1 的新轴"。
+    #   x_max 原本是一维向量 (M,)，写成 x_max[:, None] 后变成二维列向量 (M, 1)。
+    #   这样它就能和 x 的 (M, N) 做广播减法：(M, 1) 会被自动复制成 (M, N)，
+    #   于是每一行 x[i, :] 都减掉自己那一行的最大值 x_max[i]。
+    #   如果直接写 x - x_max（形状是 (M, N) - (M,)），PyTorch 会按"右对齐"广播规则
+    #   把 (M,) 当成 (1, M) 去匹配最后一维 N，结果要么报错要么算错，所以必须显式补一个轴。
     z = x - x_max[:, None]                         # 读 MN+M，写 MN
     numerator = torch.exp(z)                       # 读 MN，写 MN
-    denominator = numerator.sum(dim=1)             # 读 MN，写 M
+    denominator = numerator.sum(dim=1)             # 读 MN，写 M；denominator shape = (M,)
+    # 同样的道理，denominator[:, None] 把 (M,) 变成 (M, 1)，
+    # 才能和 numerator 的 (M, N) 做逐元素除法（每行除以该行的归一化常数）。
     ret = numerator / denominator[:, None]         # 读 MN+M，写 MN
     return ret
 ```

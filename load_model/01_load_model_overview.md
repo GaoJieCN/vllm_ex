@@ -50,10 +50,54 @@ GPUModelRunner（一个 Worker 内部持有一个）
 | **GPUModelRunner** | Worker 内部真正负责「在自己这张卡上 forward 模型」的对象，持有模型实例、KV cache、注意力计算调度等 |
 | **TP（Tensor Parallelism，张量并行）** | 把单个算子的权重矩阵切成 N 份，分布到 N 张 GPU 上同时算。我们这里设 `tp=4`，所以 1 个模型被切成 4 份 |
 | **TP rank** | 当前 Worker 是 TP 切分中的第几份，取值 `0 ~ tp_size-1`。比如 `tp=4` 时，rank 取值 `0,1,2,3` |
+| **RPC（Remote Procedure Call，远程过程调用）** | "跨进程调函数"机制——主进程发条消息说"调用你那边的 X 方法"，Worker 收到后在自己进程里执行。vLLM 里实际是**同机进程间通信**（基于 ZeroMQ + 共享内存），并不真"远程"，但接口形式跟跨机 RPC 一样 |
 
 > 为什么是「每张 GPU 一个 Worker」？因为 vLLM 用 PyTorch 的分布式通信（NCCL）做张量并行，一个进程对应一张 GPU 是最干净的方式。
 
-我们这一章的视角：**站在某一个 Worker 内部**，看它怎么把自己那份模型加载好。其他 Worker 同时在做一模一样的事。
+### 多说几句：为什么 vLLM 必须用 RPC？
+
+第一次看到"RPC"这种字眼会觉得很重——其实它在这里只是"多进程协作"的工具。原因：
+
+1. **Python GIL（全局解释器锁）**：单 Python 进程多线程没法真正并行做 CPU 工作。要并行驱动 4 张 GPU，必须开 **4 个进程**。
+2. **NCCL 限制**：NCCL（GPU 间通信库）要求一个进程对应一张 GPU。
+
+这 4 个 Worker 进程是**完全独立的 OS 进程**——地址空间隔离，不能直接共享 Python 对象。EngineCore 想让它们做事，只能通过**消息传递**。这就是 RPC 在 vLLM 里的角色。
+
+核心接口叫 `collective_rpc`（"集体 RPC"，对所有 Worker 同时发一个 RPC）：
+
+```python
+# 让所有 Worker 同时调用自己的 load_model() 方法
+results = engine.collective_rpc("load_model")
+# results 是个 list，4 个元素，每个 Worker 各返回一份
+```
+
+调用一次的内部流程：
+
+```
+主进程：把方法名 "load_model" + 参数 → 打包成消息
+        │
+        │ ZeroMQ（一种轻量消息队列库）
+        ▼
+   ┌────┴────┬─────────┬─────────┐
+   ▼         ▼         ▼         ▼
+Worker0   Worker1   Worker2   Worker3
+  │         │         │         │
+  │ 各自在自己的进程里 调用 self.load_model(...)
+  ▼         ▼         ▼         ▼
+返回值     返回值     返回值     返回值
+   └────┬────┴─────────┴─────────┘
+        │ ZeroMQ 回送
+        ▼
+主进程：收齐 4 份 → 组成 list 返回
+```
+
+**单机 4 卡**用 ZeroMQ + 共享内存；**跨机多卡**走真正的网络 RPC。**调用方代码完全不变**——这是 RPC 抽象的好处。
+
+所以上面那张图里那行 "RPC 通知所有 Worker" 在源码里就是一句 `engine_core.collective_rpc("load_model", ...)`。
+
+### 这一章的视角
+
+我们站在**某一个 Worker 内部**，看它怎么把自己那份模型加载好。其他 Worker 同时在做一模一样的事，只是 TP rank 不同（决定它该加载哪一份切片）。
 
 ---
 
@@ -112,7 +156,18 @@ GPUModelRunner（一个 Worker 内部持有一个）
 
 ### 动作 A：`get_model_loader(load_config)` —— 选一个 ModelLoader
 
-`ModelLoader` 是 vLLM 抽象出来的「权重加载器」，它的工作是：**给定 `(vllm_config, model_config)`，返回一个加载好权重的 `nn.Module`**。
+`ModelLoader` 是 vLLM 抽象出来的「模型加载器」。看名字像是"只管加载权重"，但实际上它把**整个加载流程串起来**——给定 `(vllm_config, model_config)`，它会按顺序做 4 件事，最终返回一个**可以直接 `forward()` 的 `nn.Module`**：
+
+| 步 | 干啥 | 对应源码 |
+|---|---|---|
+| 1 | **建骨架**：实例化 `nn.Module` 子类，在 GPU 上分配"**空**"张量（数值是垃圾）| `initialize_model(...)` |
+| 2 | **读权重**：从磁盘 `.safetensors` / `.bin` 把权重数据**填进**第 1 步那些空张量 | `self.load_weights(model, model_config)` |
+| 3 | **后处理**：把权重转成 kernel 期待的内存格式（量化层 repack、AWQ reorder、Marlin 打包成 4-bit 等）| `process_weights_after_loading(...)` |
+| 4 | **切 eval 模式**：关掉 dropout/batchnorm 的训练逻辑，模型进入推理状态 | `model.eval()` |
+
+> ⚠️ 第 3 步在量化模型上**极其关键**。GPTQ/AWQ/Marlin 这些量化方法，磁盘里的权重排布和 kernel 真正吃的内存格式不一样（要 4-bit packed、特殊 stride、shuffle 过的索引）。这一步把它们对齐，否则 kernel 跑不起来或者跑得慢一个数量级。
+
+后面 1.4 节会贴出 `BaseModelLoader.load_model()` 的完整源码，你能看到这 4 步严格按顺序排列。
 
 vLLM 自带了多种加载器（位于 `vllm-main/vllm/model_executor/model_loader/`）：
 
@@ -295,21 +350,21 @@ return model.eval()
          ├── set_default_torch_dtype(dtype) ── 设默认数据类型
          ├── with target_device:             ── 设默认设备
          │
-         ├── ┌──────────────────────────────────────────────────┐
-         │   │ A. initialize_model(...)                          │   ← 第 3 章详解
-         │   │    ├── get_model_architecture(model_config)       │
+         ├── ┌───────────────────────────────────────────────────────┐
+         │   │ A. initialize_model(...)                              │  ← 第 3 章详解
+         │   │    ├── get_model_architecture(model_config)           │
          │   │    │    └── model_config.registry.resolve_model_cls() │  ← 第 2 章详解
          │   │    │                                                  │
-         │   │    └── model_class(vllm_config=..., prefix=...)   │
-         │   │       此时模型骨架完成，权重还是随机数               │
-         │   └──────────────────────────────────────────────────┘
+         │   │    └── model_class(vllm_config=..., prefix=...)       │
+         │   │       此时模型骨架完成，权重还是随机数                     │
+         │   └───────────────────────────────────────────────────────┘
          │
          ├── ┌──────────────────────────────────────────────────┐
          │   │ B. self.load_weights(model, model_config)        │   ← 第 4 章详解
          │   │    ├── 准备权重文件列表（safetensors）              │
-         │   │    ├── 构造 (name, tensor) 生成器                   │
-         │   │    └── model.load_weights(weights_iter)            │
-         │   │       逐个把权重张量 copy_ 到模型对应参数            │
+         │   │    ├── 构造 (name, tensor) 生成器                  │
+         │   │    └── model.load_weights(weights_iter)          │
+         │   │       逐个把权重张量 copy_ 到模型对应参数             │
          │   └──────────────────────────────────────────────────┘
          │
          ├── process_weights_after_loading()  ── 量化等后处理

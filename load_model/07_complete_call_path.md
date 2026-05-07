@@ -701,45 +701,45 @@ DefaultModelLoader.load_weights(model, model_config)
   llm = LLM(model="Qwen/Qwen3-1.7B")
         │
         ▼
-  LLM.__init__                                         vllm/entrypoints/llm.py:212
+  LLM.__init__ [vllm/entrypoints/llm.py:212]
         │
         │  engine_args = EngineArgs(...)
         │  self.llm_engine = LLMEngine.from_engine_args(engine_args, ...)
         ▼
-  LLMEngine.from_engine_args                           vllm/v1/engine/llm_engine.py:152
+  LLMEngine.from_engine_args [vllm/v1/engine/llm_engine.py:152]
         │
         │  vllm_config = engine_args.create_engine_config(...)
         │  executor_class = Executor.get_class(vllm_config)
         │  return cls(vllm_config, executor_class, ...)
         ▼
-  LLMEngine.__init__                                   vllm/v1/engine/llm_engine.py:50
+  LLMEngine.__init__ [vllm/v1/engine/llm_engine.py:50]
         │
         │  self.engine_core = EngineCoreClient.make_client(
         │      multiprocess_mode=True, asyncio_mode=False,
         │      vllm_config, executor_class, ...
         │  )
         ▼
-  EngineCoreClient.make_client                         vllm/v1/engine/core_client.py:81
+  EngineCoreClient.make_client [vllm/v1/engine/core_client.py:81]
         │
         │  multiprocess=True → SyncMPClient(...)
         │  multiprocess=False → InprocClient(...)
         │  （以下以 InprocClient 为例，SyncMPClient 只是把 EngineCore fork 到子进程）
         ▼
-  InprocClient.__init__                                vllm/v1/engine/core_client.py:284
+  InprocClient.__init__ [vllm/v1/engine/core_client.py:284]
         │
         │  self.engine_core = EngineCore(vllm_config, executor_class, ...)
         ▼
-  EngineCore.__init__                                  vllm/v1/engine/core.py:91
+  EngineCore.__init__ [vllm/v1/engine/core.py:91]
         │
         │  self.model_executor = executor_class(vllm_config)
         │  ↓ 触发 Executor.__init__ → _init_executor
         ▼
-  Executor.__init__                                    vllm/v1/executor/abstract.py:94
+  Executor.__init__ [vllm/v1/executor/abstract.py:94]
         │
         │  ...摊 config 到 self...
         │  self._init_executor()
         ▼
-  UniProcExecutor._init_executor                       vllm/v1/executor/uniproc_executor.py:27
+  UniProcExecutor._init_executor [vllm/v1/executor/uniproc_executor.py:27]
         │
         │  self.driver_worker = WorkerWrapperBase(rpc_rank=0)
         │  self.driver_worker.init_worker(all_kwargs=[kwargs])

@@ -147,18 +147,81 @@ def main():
         )
 ```
 
-三件事：
+四件事：
 
 1. **`engine_args.create_engine_config(...)`**：把扁平的 `EngineArgs` 转成结构化的 `VllmConfig`——一个嵌套着 `ModelConfig`、`ParallelConfig`、`CacheConfig`、`LoadConfig`、`DeviceConfig` 等子配置的大对象。**后面所有阶段都靠它**：
    - `model_config.architectures = ["Qwen3ForCausalLM"]`（从 HF `config.json` 读出）
    - `model_config.model = "/...本地缓存目录..."`
    - `parallel_config.tensor_parallel_size = 1`（默认）
    - `load_config.load_format = "auto"`（默认）
-2. **`Executor.get_class(vllm_config)`**：根据 `parallel_config.distributed_executor_backend` 选一个 `Executor` 子类（**单 GPU 默认 `UniProcExecutor`、多 GPU 默认 `MultiprocExecutor`**）。这里**只是选类**，还没实例化。
+2. **`Executor.get_class(vllm_config)`**：根据 `parallel_config.distributed_executor_backend` 选一个 `Executor` 子类。这里**只是选类，还没实例化**。详见下面 7.3.2 节。
 3. **`enable_multiprocessing`**：环境变量 `VLLM_ENABLE_V1_MULTIPROCESSING` 控制 v1 引擎要不要把 `EngineCore` 放到独立子进程跑。**默认开启**。
 4. 调 `cls(...)` 进入 `LLMEngine.__init__`。
 
-### 7.3.2 `LLMEngine.__init__` —— 构造引擎核心客户端
+### 7.3.2 `Executor.get_class` —— `executor_class` 到底是怎么选出来的？
+
+这是一个非常关键的问题：`executor_class` 这个变量从 `from_engine_args` 开始，一路透传到 `LLMEngine.__init__` → `EngineCoreClient.make_client` → `EngineCore.__init__`，最终在 `EngineCore.__init__` 里被**实例化**。我们先搞清楚它是**哪个类**。
+
+源码：`vllm-main/vllm/v1/executor/abstract.py:47`
+
+```47:92:vllm-main/vllm/v1/executor/abstract.py
+    @staticmethod
+    def get_class(vllm_config: VllmConfig) -> type["Executor"]:
+        executor_class: type[Executor]
+        parallel_config = vllm_config.parallel_config
+        distributed_executor_backend = parallel_config.distributed_executor_backend
+        if isinstance(distributed_executor_backend, type):
+            ...
+            executor_class = distributed_executor_backend
+        elif distributed_executor_backend == "ray":
+            ...
+            executor_class = RayDistributedExecutor
+        elif distributed_executor_backend == "mp":
+            from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+            executor_class = MultiprocExecutor
+        elif distributed_executor_backend == "uni":
+            from vllm.v1.executor.uniproc_executor import UniProcExecutor
+            executor_class = UniProcExecutor
+        elif distributed_executor_backend == "external_launcher":
+            executor_class = ExecutorWithExternalLauncher
+        elif isinstance(distributed_executor_backend, str):
+            executor_class = resolve_obj_by_qualname(distributed_executor_backend)
+        ...
+        return executor_class
+```
+
+逻辑就是一张映射表：
+
+| `distributed_executor_backend` 的值 | 返回的 `executor_class` | 什么时候走这条 |
+|---|---|---|
+| `"uni"` | `UniProcExecutor` | **单 GPU（`world_size == 1`）** |
+| `"mp"` | `MultiprocExecutor` | **多 GPU、单机多卡（`world_size > 1`）** |
+| `"ray"` | `RayDistributedExecutor` | 多机多卡 / Ray 环境 |
+| `"external_launcher"` | `ExecutorWithExternalLauncher` | torchrun 启动 |
+| 一个 `type` 对象 | 直接用 | 用户自定义 Executor 子类 |
+| 其他字符串 | `resolve_obj_by_qualname(...)` | 用户传全限定名 |
+
+**那 `distributed_executor_backend` 的默认值又是怎么确定的？** 答案在 `ParallelConfig.__post_init__` 里（`vllm/config/parallel.py:794~839`）：
+
+```python
+# 多 GPU 时的默认选择逻辑
+if self.distributed_executor_backend is None and self.world_size_across_dp > 1:
+    backend = "mp"    # 默认用多进程
+    # ... 一系列特殊情况判断（TPU、多机、Ray placement group 等）
+    self.distributed_executor_backend = backend
+
+# 单 GPU 时的默认值
+if self.distributed_executor_backend is None and self.world_size == 1:
+    self.distributed_executor_backend = "uni"
+```
+
+所以对于我们的 `basic.py` 示例（`tensor_parallel_size=1`，单 GPU）：
+
+> **`executor_class` = `UniProcExecutor`**
+
+这个类对象会被原封不动地透传到 `EngineCore.__init__` 的 `self.model_executor = executor_class(vllm_config)` 那一行。
+
+### 7.3.3 `LLMEngine.__init__` —— 构造引擎核心客户端（`executor_class` 的透传）
 
 ```50:132:vllm-main/vllm/v1/engine/llm_engine.py
     def __init__(
@@ -176,10 +239,12 @@ def main():
             multiprocess_mode=multiprocess_mode,
             asyncio_mode=False,
             vllm_config=vllm_config,
-            executor_class=executor_class,
+            executor_class=executor_class,   # ← 注意：原封不动往下传
             log_stats=self.log_stats,
         )
 ```
+
+注意 `executor_class` 参数的类型标注是 `type[Executor]`——它是一个**类对象**（不是实例），在 7.3.2 节已经由 `Executor.get_class(vllm_config)` 选好了（单 GPU 就是 `UniProcExecutor`）。`LLMEngine.__init__` 自己**不使用也不实例化**这个类，而是把它原封不动地传给 `EngineCoreClient.make_client()`，后者再透传给 `EngineCore.__init__()`——**真正的实例化发生在 7.5 节的 `EngineCore.__init__` 里**。
 
 这里最关键的一行是 `EngineCoreClient.make_client(...)`。它返回的是**「能跨进程调 EngineCore」的客户端对象**。下一站要看的就是它。
 
@@ -286,11 +351,59 @@ class EngineCore:
 self.model_executor = executor_class(vllm_config)
 ```
 
+### 这一行到底调用了什么代码？
+
+在 7.3.2 节我们已经知道，对于单 GPU 场景，`executor_class` 就是 `UniProcExecutor`。所以这一行等价于：
+
+```python
+self.model_executor = UniProcExecutor(vllm_config)
+```
+
+但 `UniProcExecutor` 自己**没有定义 `__init__`**！它继承自 `Executor`（`vllm/v1/executor/abstract.py`），Python 的 MRO（方法解析顺序）会走到**父类** `Executor.__init__`：
+
+```94:112:vllm-main/vllm/v1/executor/abstract.py
+    @instrument(span_name="Executor init")
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+    ) -> None:
+        self.vllm_config = vllm_config
+        ...
+        self._init_executor()       # ← 关键：调用子类重写的抽象方法
+        self.is_sleeping = False
+        ...
+```
+
+`Executor.__init__` 做完 config 赋值后，立即调用 `self._init_executor()`。由于 `self` 的实际类型是 `UniProcExecutor`，Python 多态机制会调用 `UniProcExecutor._init_executor()`（`vllm/v1/executor/uniproc_executor.py:27`），正是这个方法里创建 Worker 并触发模型加载。
+
+**完整的调用展开**（以单 GPU 为例）：
+
+```
+executor_class(vllm_config)
+  ↓ 即 UniProcExecutor(vllm_config)
+  ↓ 走父类 Executor.__init__(vllm_config)        ← abstract.py:94
+      ├── 把 vllm_config 中的各个子 config 赋值到 self
+      └── self._init_executor()                    ← 多态，走子类实现
+            ↓ UniProcExecutor._init_executor()     ← uniproc_executor.py:27
+                ├── self.driver_worker = WorkerWrapperBase(rpc_rank=0)
+                ├── self.driver_worker.init_worker(all_kwargs=[kwargs])
+                │     └── self.worker = Worker(**kwargs)
+                ├── self.driver_worker.init_device()
+                │     └── Worker.init_device()  → 设 GPU + 构造 GPUModelRunner
+                └── self.driver_worker.load_model()
+                      └── Worker.load_model()   → GPUModelRunner.load_model()
+                            └── DefaultModelLoader.load_model()
+                                  ├── initialize_model()   ← 骨架实例化
+                                  └── load_weights()       ← 权重灌入 GPU
+```
+
+> **如果是多 GPU 场景**（`executor_class = MultiprocExecutor`），同样走 `Executor.__init__` → `self._init_executor()`，只不过多态分发到的是 `MultiprocExecutor._init_executor()`（`multiproc_executor.py:109`），它会 fork N 个子进程，每个子进程内部各自走一遍 `Worker.load_model()`。
+
 这一行**触发**了：
 
 - `Executor.__init__()` →
-- `Executor._init_executor()` → 创建 Worker 进程 →
-- 每个 Worker 内部调 `WorkerBase.load_model()` →
+- `Executor._init_executor()`（多态到子类实现） → 创建 Worker（进程） →
+- 每个 Worker 内部调 `Worker.load_model()` →
 - 一直到 `Qwen3ForCausalLM.load_weights()` 把权重写到 GPU。
 
 也就是说，**「模型加载」这件事完全发生在 `executor_class(vllm_config)` 这一句调用栈里**——其余 `EngineCore.__init__` 后续的代码（KV cache 配置、Scheduler 构造、Hash 函数初始化等）都是模型加载完之后才执行的。
@@ -710,10 +823,14 @@ DefaultModelLoader.load_weights(model, model_config)
         │
         │  vllm_config = engine_args.create_engine_config(...)
         │  executor_class = Executor.get_class(vllm_config)
+        │     ↓ 读 parallel_config.distributed_executor_backend
+        │     ↓ 单GPU → "uni" → UniProcExecutor
+        │     ↓ 多GPU → "mp"  → MultiprocExecutor
         │  return cls(vllm_config, executor_class, ...)
         ▼
   LLMEngine.__init__ [vllm/v1/engine/llm_engine.py:50]
         │
+        │  # executor_class 原封不动透传
         │  self.engine_core = EngineCoreClient.make_client(
         │      multiprocess_mode=True, asyncio_mode=False,
         │      vllm_config, executor_class, ...
@@ -732,12 +849,13 @@ DefaultModelLoader.load_weights(model, model_config)
   EngineCore.__init__ [vllm/v1/engine/core.py:91]
         │
         │  self.model_executor = executor_class(vllm_config)
-        │  ↓ 触发 Executor.__init__ → _init_executor
+        │  ↓ 即 UniProcExecutor(vllm_config)（单GPU场景）
+        │  ↓ UniProcExecutor 没有 __init__，走父类
         ▼
   Executor.__init__ [vllm/v1/executor/abstract.py:94]
         │
         │  ...摊 config 到 self...
-        │  self._init_executor()
+        │  self._init_executor()  ← 多态：走 UniProcExecutor 的实现
         ▼
   UniProcExecutor._init_executor [vllm/v1/executor/uniproc_executor.py:27]
         │
@@ -878,7 +996,170 @@ DefaultModelLoader.load_weights(model, model_config)
 
 ---
 
-## 7.15 小结
+## 7.15 全链路中的五处懒加载——每一处「什么时候」决定「加载哪个类」？
+
+读完前面的调用链你会发现，vLLM 在很多地方**不是直接 `import` 一个类再用**，而是先存一个**字符串**或者在 `if-elif` 分支里做**延迟 import**。这种"懒加载"设计的核心目的只有一个：**避免在主进程（驱动进程）中过早 `import` GPU 相关代码，从而触发 CUDA 初始化**。
+
+下面把全链路中出现的 **5 处懒加载**全部列出来，说清楚每一处：①「什么时候」决定要加载哪个类，②依据什么信息做决定，③真正 `import` 发生在哪里。
+
+### 懒加载 ①：选 Executor 子类 —— `Executor.get_class()`
+
+| | |
+|---|---|
+| **决策时刻** | 7.3.1 节 `LLMEngine.from_engine_args()` 调用 `Executor.get_class(vllm_config)` 时 |
+| **决策依据** | `parallel_config.distributed_executor_backend`（字符串，在更早的 `ParallelConfig.__post_init__()` 里根据 `world_size` 等信息自动填入默认值） |
+| **映射关系** | `"uni"` → `UniProcExecutor`，`"mp"` → `MultiprocExecutor`，`"ray"` → `RayDistributedExecutor` 等 |
+| **真正 import** | 在 `Executor.get_class()` 的 `if-elif` 分支内，用 `from vllm.v1.executor.xxx import XxxExecutor` 延迟导入 |
+| **源码位置** | `vllm/v1/executor/abstract.py:47` |
+
+```python
+# abstract.py 中的懒 import——只有命中对应分支才执行 import
+elif distributed_executor_backend == "mp":
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+    executor_class = MultiprocExecutor
+elif distributed_executor_backend == "uni":
+    from vllm.v1.executor.uniproc_executor import UniProcExecutor
+    executor_class = UniProcExecutor
+```
+
+> 此时拿到的是**类对象**（不是实例），它会一路透传到 `EngineCore.__init__` 才被实例化（7.5 节）。
+
+### 懒加载 ②：选 Worker 类 —— `resolve_obj_by_qualname(worker_cls)`
+
+| | |
+|---|---|
+| **决策时刻** | 分两步。**字符串赋值**发生在 `engine_args.create_engine_config()` 期间，由各平台的 `check_and_update_config()` 把 `"auto"` 替换为具体全限定名；**真正 import** 发生在 7.7 节 `WorkerWrapperBase.init_worker()` 中 |
+| **决策依据** | `parallel_config.worker_cls`（字符串），默认值 `"auto"` 由平台层自动替换 |
+| **映射关系** | CUDA → `"vllm.v1.worker.gpu_worker.Worker"`，ROCm → 同上，CPU → `"vllm.v1.worker.cpu_worker.CPUWorker"`，XPU → `"vllm.v1.worker.xpu_worker.XPUWorker"` |
+| **真正 import** | `resolve_obj_by_qualname(qualname)` 内部做 `importlib.import_module(module_name)` + `getattr(module, class_name)` |
+| **源码位置** | 赋值：`vllm/platforms/cuda.py:222`；解析：`vllm/v1/worker/worker_base.py:242` → `vllm/utils/import_utils.py:104` |
+
+```python
+# platforms/cuda.py —— 把 "auto" 替换为具体字符串（在 create_engine_config 时执行）
+if parallel_config.worker_cls == "auto":
+    parallel_config.worker_cls = "vllm.v1.worker.gpu_worker.Worker"
+
+# worker_base.py —— 真正 import（在 init_worker 时执行，可能已在子进程中）
+worker_class = resolve_obj_by_qualname(parallel_config.worker_cls)
+#  ↓ 等价于
+#  module = importlib.import_module("vllm.v1.worker.gpu_worker")
+#  worker_class = getattr(module, "Worker")
+```
+
+> 之所以用**字符串**而不是直接持有类对象，是因为 `worker_cls` 需要跨进程传递（`MultiprocExecutor` fork 子进程时通过序列化传参），字符串天然可序列化，而类对象不行。
+
+### 懒加载 ③：选 GPUModelRunner 版本 —— `Worker.init_device()` 中的条件 import
+
+| | |
+|---|---|
+| **决策时刻** | 7.8 节 `Worker.init_device()` 执行时 |
+| **决策依据** | `self.use_v2_model_runner`（布尔值，受环境变量 `VLLM_USE_V2_MODEL_RUNNER` 控制） |
+| **映射关系** | `True` → `vllm.v1.worker.gpu.model_runner.GPUModelRunner`（V2），`False` → `vllm.v1.worker.gpu_model_runner.GPUModelRunner`（V1） |
+| **真正 import** | 在 `if-else` 分支内做 `from vllm.v1.worker.gpu.model_runner import GPUModelRunner` |
+| **源码位置** | `vllm/v1/worker/gpu_worker.py:~293` |
+
+```python
+# gpu_worker.py —— 在 Worker 进程内部才 import
+if self.use_v2_model_runner:
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner as GPUModelRunnerV2
+    self.model_runner = GPUModelRunnerV2(self.vllm_config, self.device)
+else:
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner as GPUModelRunnerV1
+    self.model_runner = GPUModelRunnerV1(self.vllm_config, self.device)
+```
+
+### 懒加载 ④：选 ModelLoader —— `get_model_loader(load_config)`
+
+| | |
+|---|---|
+| **决策时刻** | 7.10 节 `GPUModelRunner.load_model()` 中调用 `get_model_loader(...)` 时 |
+| **决策依据** | `load_config.load_format`（字符串，默认 `"auto"`） |
+| **映射关系** | 是一个**静态字典** `_LOAD_FORMAT_TO_MODEL_LOADER`，如 `"auto"/"hf"/"safetensors"/"pt"` → `DefaultModelLoader`，`"bitsandbytes"` → `BitsAndBytesModelLoader`，`"gguf"` → `GGUFModelLoader` 等 |
+| **真正 import** | 这些 Loader 类在 `vllm/model_executor/model_loader/__init__.py` **模块级**就已经 import 了（不算严格的懒加载），但该模块本身直到 Worker 进程里才被首次 import |
+| **源码位置** | `vllm/model_executor/model_loader/__init__.py:48~64`（字典定义），`:120`（`get_model_loader` 函数） |
+
+```python
+# __init__.py —— 静态映射表
+_LOAD_FORMAT_TO_MODEL_LOADER = {
+    "auto": DefaultModelLoader,
+    "hf": DefaultModelLoader,
+    "bitsandbytes": BitsAndBytesModelLoader,
+    "gguf": GGUFModelLoader,
+    ...
+}
+
+def get_model_loader(load_config):
+    return _LOAD_FORMAT_TO_MODEL_LOADER[load_config.load_format](load_config)
+```
+
+### 懒加载 ⑤：选模型类 —— `_LazyRegisteredModel.load_model_cls()`
+
+| | |
+|---|---|
+| **决策时刻** | 7.12 节子站 A `initialize_model()` → `get_model_architecture()` → `ModelRegistry.resolve_model_cls()` 时 |
+| **决策依据** | `model_config.architectures`（列表，来自 HF `config.json` 的 `"architectures"` 字段，如 `["Qwen3ForCausalLM"]`） |
+| **映射关系** | 注册表字典 `_MODELS`，key 是架构名（如 `"Qwen3ForCausalLM"`），value 是 `_LazyRegisteredModel(module_name="vllm.model_executor.models.qwen3", class_name="Qwen3ForCausalLM")` |
+| **真正 import** | `_LazyRegisteredModel.load_model_cls()` 内部做 `importlib.import_module("vllm.model_executor.models.qwen3")` + `getattr(mod, "Qwen3ForCausalLM")` |
+| **源码位置** | `vllm/model_executor/models/registry.py:884`（`load_model_cls`）；注册表本身在同文件顶部的 `_MODELS` 字典 |
+
+> 这是前面 6 章反复讲过的「[第 2 章](./02_model_registry.md)」核心机制。注册表里存的只是 `(模块路径字符串, 类名字符串)` 二元组，**直到真正需要实例化模型时才 import 那个 `.py` 文件**。
+
+### 五处懒加载总览
+
+把以上 5 处画成一张时间线，可以清楚地看到**决策时刻**和**真正 import 时刻**的关系：
+
+```
+时间线（从上往下执行）                     决策依据               真正 import 位置
+─────────────────────────────────────────────────────────────────────────────────
+engine_args.create_engine_config()
+  ├── ParallelConfig.__post_init__()
+  │     ├── distributed_executor_backend = "uni"   ← ① 的依据确定
+  │     └── worker_cls = "auto"
+  └── CudaPlatform.check_and_update_config()
+        └── worker_cls = "vllm...gpu_worker.Worker" ← ② 的依据确定
+
+Executor.get_class(vllm_config)              ①决策+import ← 懒加载 ①
+  └── from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+    ... executor_class 透传 ...
+
+EngineCore.__init__()
+  └── executor_class(vllm_config)
+        └── UniProcExecutor._init_executor()
+              │
+              ├── WorkerWrapperBase.init_worker()   ②真正import ← 懒加载 ②
+              │     └── resolve_obj_by_qualname("vllm...gpu_worker.Worker")
+              │
+              ├── Worker.init_device()              ③决策+import ← 懒加载 ③
+              │     └── from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+              │
+              └── Worker.load_model()
+                    └── GPUModelRunner.load_model()
+                          │
+                          ├── get_model_loader(load_config)   ④决策 ← 懒加载 ④
+                          │     └── _LOAD_FORMAT_TO_MODEL_LOADER["auto"] → DefaultModelLoader
+                          │
+                          └── DefaultModelLoader.load_model()
+                                └── initialize_model()
+                                      └── get_model_architecture()
+                                            └── _LazyRegisteredModel    ⑤决策+import ← 懒加载 ⑤
+                                                  .load_model_cls()
+                                                  └── importlib.import_module("...qwen3")
+```
+
+### 为什么要这么做？
+
+一句话总结：**让主进程尽可能"轻"，把 GPU 相关的 import 全部推迟到 Worker 进程里**。
+
+具体原因：
+
+1. **避免 CUDA 初始化污染**：`import torch.cuda` 或 import 一个含 CUDA 算子的模块，会触发 CUDA context 初始化。如果主进程先初始化了 CUDA，再 `fork` 出 Worker 子进程，子进程会继承这个已损坏的 CUDA context，导致各种诡异的 GPU 报错。
+2. **跨进程序列化**：`MultiprocExecutor` 通过 `multiprocessing` fork 子进程时，传参必须可序列化。字符串天然可序列化，而类对象、模块对象不行。所以 `worker_cls`、`_LazyRegisteredModel` 都用字符串存储。
+3. **按需加载节省内存**：vLLM 注册了上百个模型类，如果在 import 阶段就全部加载，会浪费大量内存和启动时间。懒加载让你用 Qwen3 就只 import `qwen3.py`，不会碰 LLaMA、DeepSeek 等无关代码。
+
+---
+
+## 7.16 小结
 
 这一章给你两样东西：
 

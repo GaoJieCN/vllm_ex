@@ -1,0 +1,331 @@
+和视频内容比，新增了 vLLM v1 架构总览章节。
+从前文中可以看出，ModelRunner 是每个模型分片的实际拥有者。例如，在配置了张量并行的推理服务中，每个 ModelRunner 实例各自持有一份模型权重分片以及对应的 KV Cache。此外，它还承担着一个关键职责：在接收到调度器输出的结果后，执行实际的模型推理计算。本节课的内容就是分析它在收到调度结果后，如何计算其所占用的显存页表（block table），以及每个 block 在页表中的相对偏移。这些信息在后续的推理过程中——尤其是在 PagedAttention 机制中——是必不可少的。在深入解析 ModelRunner 如何执行模型推理之前，我们先自顶上下回顾下 vLLM v1 的核心组件架构，及核心组件的介绍。
+一 vLLM v1 架构总览
+1.1 vLLM v1 架构核心类介绍
+vLLM 提供了多个与系统交互的入口点，主要是用于执行离线推理的 LLM 类和 OpenAI 兼容 API 服务器的 vllm serve 命令。下图展示了它们之间的关系。
+LLM 类和 vllm serve 命令的使用都很简单，在第一章都已经叙述过，本文不再赘述。
+[图片]
+上图可以看到 LLM 类和 vllm serve 命令分别是调用了 LLMEngine class 和 AsyncLLM class, 很明显，LLMEngine 和 AsyncLLM 类是 vLLM 系统运行的核心，负责处理模型推理和异步请求处理。
+[图片]
+1. LLMEngine 和 AsyncLLM 介绍
+LLMEngine 类是 vLLM 引擎的核心组件。它负责接收客户端请求并从模型生成输出。LLMEngine 包括输入处理、模型执行（可能分布在多个主机和/或 GPU 上）、调度和输出处理。
+- 输入处理：使用指定的 Tokenizer 处理输入文本的分词。
+- 调度：选择在每个步骤中处理哪些请求。
+- 模型执行：管理语言模型的执行，包括跨多个 GPU 的分布式执行。
+- 输出处理：处理模型生成的输出，将语言模型中的 token ID 解码为人类可读的文本。
+对应代码在 vllm/vllm/v1/engine/llm_engine.py 中。
+而 AsyncLLM 类是 LLMEngine 类的一个异步封装，它使用 asyncio 创建一个后台循环，持续处理传入请求。AsyncLLM 专为在线服务设计，可以处理多个并发请求并将输出流式传输到客户端。
+对应代码在实现 vllm/vllm/v1/engine/async_llm.py 中。
+2. EngineCore 介绍
+EngineCoreProc（或 DPEngineCoreProc，在数据并行场景下）：是引擎的核心进程类，负责管理整个推理循环。它封装了 EngineCore，并在后台进程中运行，支持多 GPU 环境下的并行。EngineCoreProc 通过 ZeroMQ 或 Ray 等机制处理输入/输出队列，实现与 API 服务器的异步通信。它包含一个忙碌循环（busy loop），用于持续调度和执行请求。在多进程架构中，EngineCoreProc 管理输入线程、输出线程，并与 Executor 交互。
+3. Scheduler Executor 介绍
+Scheduler：调度器类，嵌入在 EngineCore 中，负责请求的批处理和资源分配。它维护请求队列（waiting、running、swapped），根据策略（如 FCFS 或优先级）决定每个步骤处理的 token 数量。Scheduler 输出 SchedulerOutput，包括批次序列、执行元数据和 KV 缓存块分配，然后传递给 Executor 执行。Scheduler 支持异步单步调度，优化了预填充（prefill）和解码（decode）阶段的混合处理。
+Executor 是实际执行推理计算的抽象层，它位于 Scheduler 和 Worker 之间，主要作用是将调度器（Scheduler）决定的计算任务分发给底层的 Worker 进程，并协调它们的执行。它会直接管理和协调 Worker 进程或者或 Ray Actor（如果是分布式 Ray 运行）
+4. Worker 介绍
+Worker 是运行模型推理的进程！vLLM 遵循使用一个进程控制一个加速设备（如 GPU）的常见做法。例如，如果使用大小为 2 的张量并行和大小为 2 的流水线并行，则总共有 4 个 Worker。Worker 通过其 rank 和 local_rank 进行标识。rank 是指全局 rank，用于分布式协调，local_rank 指本地 rank，用于分配设备和访问本地资源。
+5. Model Runner 介绍
+每个 Worker 都含有一个 Model Runner 对象，负责加载和运行模型。大部分模型执行逻辑都位于此处，例如准备输入张量和捕获 CUDA 图。
+6. 模型对象
+每个 Model Runner 对象都含有一个模型对象，即实际的 torch.nn.Module 实例。
+LLMEngine、Executor、Worker、ModelRunner、Model 类 5 个类对应的类层次结构关系图如下所示:
+[图片]
+1.2 vLLM 核心组件关系图解
+vLLM v1 整体架构采用多进程设计：API 服务器进程 → 引擎进程（EngineCoreProc）→ Worker 进程。EngineCoreProc 作为桥梁，内部包含 Scheduler 和 Executor；Executor 则管理多个 Worker 进程，每个 Worker 独占一张 GPU，实现高效的分布式推理。
+以下是 vLLM v1 的典型架构图，展示了这些组件的交互（从搜索到的相关图中选取，最接近用户描述的结构，其中 Model Executor 管理 GPU Worker，每个 Worker 在独立进程中）：
+[图片]
+以及另一个视角的组件关系图，聚焦于 DPEngineCoreProc 在数据并行下的多副本结构，每个包含 EngineCore和 MultiProcExecutor：
+[图片]
+以及 EngineCore 的内部流程图，可以突出 schedule() 和 execute() 的循环：
+[图片]
+图中，EngineCore 内部的关键交互流程总结如下:
+1. 请求进入 EngineCoreProc 的输入队列。
+2. Scheduler 在 EngineCore 的忙碌循环中调度请求，生成批次。
+3. Executor 接收 Scheduler 输出，协调 Worker 执行模型。
+4. 每个 Worker 在其进程中处理分配的任务，返回结果到 Executor。
+5. 输出通过队列返回到上层（如 AsyncLLM）。
+1.3 vLLM 整体运行流程图
+前面的内容让我们对 vLLM 架构的核心组件（模块）、相互关系已经有了个大致了解，下面我们再通过一张图了解vLLM v1 架构的整体运行流程，从全局的角度来理解关键模块的运行逻辑，方便我们后续学习关键特性。
+图片来源知乎文章-vLLM不知如何开始？看这篇：vLLM框架快速入门引导。截止到 2026.2.1 vLLM 已经升级到了 0.15.0 版本，其中的部分类可能已经更新名称或者弃用了，但是大致运行逻辑和用到的技术方案没有变。
+[图片]
+上图中的 TokenizerGroup 是 vLLM 0.10 及之前版本有的，最新版 0.13.0+ 已经弃用，通过 engine.get_tokenizer() 函数获取 tokenizer 实例，类型为 AnyTokenizer。
+AnyTokenizer = Union[PreTrainedTokenizer, PreTrainedTokenizerFast, TokenizerBase]
+上图中的，AsyncLLM 与 engine core 运行在不同的进程中，前者属于客户端进程，后者属于服务端进程，两者通过队列(queue)交互。engine core 的任务由 executor 下发，多个 worker 共同完成 LLM 的端到端推理。一般情况下，每个worker 拥有一张 GPU 卡，多 worker 可实现 TP/SP/EP/PP 等并行策略。
+二 ModelRunner 执行模型推理
+2.1 模型的执行
+在之前的课程中，我们讲解了调度器如何根据请求的等待时长及其所处的状态进行请求调度，最终生成当前步骤的调度结果，即 SchedulerOutput。该结构体包含多个重要字段，我们在此回顾其中几个关键部分：
+1. scheduled_new_reqs：表示本轮首次被调度的请求，通常是刚从 waiting 队列中进入执行阶段的新请求；
+2. scheduled_cached_reqs：表示之前已被调度过的请求，包括正处于 decoding 阶段的请求，或曾被抢占但在当前步骤恢复执行的请求。这类请求与新请求不同，需采用不同的处理方式；
+3. 此外还需关注的是 num_scheduled_tokens 字段，记录了本步实际调度执行的 token 总数；同时还有 finished_req_ids，表示在当前步骤已完成的请求 ID 列表。
+暂时无法在飞书文档外展示此内容
+因此，在模型执行开始前，我们需要依据这些调度结果对 ModelRunner 内部维护的状态信息进行更新。特别是对于本轮首次被调度的请求，必须为其建立并更新块表（block table）记录，以反映其在执行阶段将使用的显存块资源；而对于已经执行过的请求，则需要更新其已有的块表。例如，若当前步骤额外需要使用 block_id = 31, 33，则 ModelRunner 中的对应记录也需随之更新。这一系列状态同步操作均发生在 self._update_states 方法中。
+@torch.inference_mode()
+def execute_model(
+    self,
+    scheduler_output: "SchedulerOutput",
+    intermediate_tensors: Optional[IntermediateTensors] = None,
+) -> Union[ModelRunnerOutput, IntermediateTensors]:
+    self._update_states(scheduler_output)
+2.2 更新请求
+删除过时的请求
+在 ModelRunner 中维护的 input_batch 记录了当前步待执行的所有请求的 token 序列、块表、采样参数以及已解码出的 token 序列等信息。这些数据结构在 ModelRunner 初始化阶段即完成一次性内存分配。
+1. 预先按照 max_num_reqs × max_model_len 的最大容量申请整块 CPU pinned 内存，用于存储如 token_ids_cpu 等关键张量；
+2. 调度器在每一步仅将新增或发生变更的 token 和参数写入对应行，不重新进行内存分配，也不会立即将数据同步到 GPU。真正的数据拷贝发生在模型执行前，此时会将 CPU 中记录的 token 序列、请求的块表、每个 token 在其所属 block 中的偏移以及其他相关参数一次性拷贝至 GPU，随后才启动模型的前向推理。
+在 _update_states 方法中，首要任务是清理已结束的请求，即将其从 input_batch 中释放，并清除与该请求相关的所有资源，包括其占用的块表、token 序列以及输出 token 列表等。由于这些已完成的请求不会参与当前步骤的调度与执行，及时释放其资源至关重要。所释放的空间可用于容纳当前步需要执行的新请求，或在资源允许时恢复被抢占的请求，也包括那些仍在持续 decoding 阶段的活跃请求。比如下图就是当前要释放req1请求以及它相关的资源。
+暂时无法在飞书文档外展示此内容
+被终止的请求主要包括两类：
+1. 自然结束的请求：在当前生成过程中输出了终止符（如 end_token）或达到最大长度限制而正常完成的请求；
+2. 强制终止的请求：因用户主动中止、超时、被抢占且无法恢复，或其他异常情况导致提前退出的请求。
+这类请求一旦完成或被取消，其在 input_batch 中占用的资源必须及时释放，以确保后续调度能够高效复用内存空间，避免资源泄漏和状态混淆。这是已经完成的请求。
+def _update_states(self, scheduler_output: "SchedulerOutput") -> None:
+    """Update the cached states and the persistent batch with the scheduler
+        output.
+
+        The updated states are used by the `_prepare_inputs` function to create
+        the input GPU tensors for the model.
+
+        The SamplingMetadata is updated and copied to the GPU if there is a
+        new/resumed/paused/finished request in the batch.
+        """
+    # Remove finished requests from the cached states.
+    for req_id in scheduler_output.finished_req_ids:
+        self.requests.pop(req_id, None)
+        self.encoder_cache.pop(req_id, None)
+        # Remove the finished requests from the persistent batch.
+        # NOTE(woosuk): There could be an edge case where finished_req_ids and
+        # scheduled_req_ids overlap. This happens when a request is aborted and
+        # then resubmitted with the same ID. In this case, we treat them as two
+        # distinct requests - clearing the cached states for the first request
+        # and handling the second as a new request.
+        for req_id in scheduler_output.finished_req_ids:
+            # 移除本次没有被调度的请求
+            self.input_batch.remove_request(req_id)
+一些请求在当前步长中未被调度，因此也需要像已结束的请求一样，需要从 input_batch 中移除，但仍保留在 self.requests，以便未来某一步重新被调度时再加回 batch。
+为了识别这些请求，系统将请求集合划分为两类：
+- scheduled_req_ids：表示本轮中被实际调度的请求（即有 token 被安排执行的请求）；
+- cached_req_ids：表示当前 input_batch 中已记录的、处于活跃状态的请求 ID 集合。
+通过计算 cached_req_ids - scheduled_req_ids，即可得到本轮未被调度的请求集合，记为 unscheduled_req_ids。这些请求在之前的步骤中曾被调度并保留在批处理中，但在当前步骤由于资源限制或其他原因未能继续执行。因此，在模型执行前，必须将这些未被调度的请求从 input_batch 中清除，也就是input_batch.remove_request(req_id)。
+def _update_states(self, scheduler_output: "SchedulerOutput") -> None:
+    ...
+    ...
+    scheduled_req_ids = scheduler_output.num_scheduled_tokens.keys()
+    cached_req_ids = self.input_batch.req_id_to_index.keys()
+    unscheduled_req_ids = cached_req_ids - scheduled_req_ids
+    for req_id in unscheduled_req_ids:
+        self.input_batch.remove_request(req_id)
+处理新增请求
+暂时无法在飞书文档外展示此内容
+本轮新增的请求包含两类：
+1. 全新请求：指在当前步骤中首次被调度的请求，通常来自之前处于 waiting 状态的等待队列；
+2. 恢复类请求：指此前已出现过但因抢占、暂停等原因未连续执行的请求，包括被剥夺资源后重新提交的请求，以及此前已部分执行（如已完成 prefill 阶段）但尚未完成的请求。
+从代码逻辑可以看出，系统首先处理的是 scheduled_new_reqs 中的请求，即本轮新调度的请求。此时并不会立即更新 input_batch，而是先将这些请求的相关状态信息进行缓存和初始化。具体而言，会将这个新增请求使用的页表（block_ids）、已计算的 token 数量（num_computed_tokens）、请求 ID（req_id），以及 prefill 阶段所需的用户输入提示词（prompt_token_ids）等信息，封装为一个 CachedRequestState 对象并保存至 ModelRunner 的内部状态管理结构中self.requests。同时，也会包含output_token_ids用来存放已生成输出 token 的缓存（新请求初始化为空列表）。
+remove_request删除本轮没有被调度的请求，add_request增加本轮新增需要执行的请求。
+由于这些请求尚未在 input_batch 中分配位置，因此无需修改现有条目，而是在后续阶段通过 add_request 等操作将其正式加入批处理上下文中。这里比较重点的几个参数：
+1. prompt_token_ids：新增的请求中用户的最初输入；
+2. num_computed_tokens: 这个请求通过前向计算已经写入kv cache的上下文长度，因为有的step中不能一次处理完所有的prompt_tokens，也需要分批进行处理计算，也就是大家常说的chunked prefill；
+暂时无法在飞书文档外展示此内容
+暂时无法在飞书文档外展示此内容
+现在处理的是新增的请求（之前没有被处理/计算过的请求）
+def _update_states(self, scheduler_output: "SchedulerOutput") -> None:
+    # 在我们的例子，就是对新增的请求2相关数据
+    for new_req_data in scheduler_output.scheduled_new_reqs:
+        req_id = new_req_data.req_id
+        sampling_params = new_req_data.sampling_params
+        pooling_params = new_req_data.pooling_params
+    
+        if sampling_params and \
+        sampling_params.sampling_type == SamplingType.RANDOM_SEED:
+            generator = torch.Generator(device=self.device)
+            generator.manual_seed(sampling_params.seed)
+        else:
+            generator = None
+            # 需要被增加到input_batch中的新增请求
+            self.requests[req_id] = CachedRequestState(
+                req_id=req_id,
+                prompt_token_ids=new_req_data.prompt_token_ids,
+                mm_kwargs=new_req_data.mm_kwargs,
+                mm_positions=new_req_data.mm_positions,
+                sampling_params=sampling_params,
+                pooling_params=pooling_params,
+                generator=generator,
+                block_ids=new_req_data.block_ids,
+                num_computed_tokens=new_req_data.num_computed_tokens,
+                output_token_ids=[],
+                lora_request=new_req_data.lora_request,
+            )
+            req_ids_to_add.append(req_id)
+现在需要处理的是之前已被调度过的请求，即 scheduled_cached_reqs。这类请求与新增请求不同：它们在之前的步骤中已经被加入到 self.requests 中，因此当前不需要重新创建状态，而是对 self.requests[req_id] 中已存在的请求状态进行更新。其中最关键的更新项是显存页表（block table），即 req_state.block_ids 字段。该字段记录了当前请求所使用的物理 block ID 列表，必须根据本次调度结果进行同步更新。具体分为两种情况：
+1. 如果请求是被剥夺然后再恢复运行的也就是resumed_from_preemption等于true的情况，此类请求在之前因资源不足被抢占，其原有的显存块可能已被系统回收（free），甚至被其他请求复用。因此，在恢复执行时，它通常会被分配一组全新的 block。此时不能简单地在原有 block_ids 上追加，而应直接替换整个页表为新的 new_block_ids。
+2. 相对的如果当前请求没有被剥夺过，此类请求一直保留在批处理中，未发生中断。其原有的 block 资源仍然有效，只需将本次调度新分配的 block（new_block_ids）追加到现有页表末尾即可，采用 extend 操作完成扩容。
+此外，若该请求当前尚未存在于 input_batch 中（即不在 req_id_to_index 映射中），说明它是从抢占状态恢复或此前未被包含在当前批次中，则需将其请求 ID 加入 req_ids_to_add 列表，以便后续通过 add_request 重新纳入批处理结构。
+综上所述，上述步骤的核心目的是：在模型执行本步调度前，更新 input_batch 所依赖的请求状态（req_state），对于 req_id = 1 的请求，当前使用 3 个 block，编号分别为 31、32、33。具体的页表划分方式可参考此前课程内容。若该请求在本轮新增一个显存块（如 block 45），则需将该 block 同步添加至其 block_ids 列表，并最终反映到 InputBatch 的块表管理结构中。
+暂时无法在飞书文档外展示此内容
+def _update_states(self, scheduler_output: "SchedulerOutput") -> None:
+    req_data = scheduler_output.scheduled_cached_reqs
+    for i, req_id in enumerate(req_data.req_ids):
+        req_state = self.requests[req_id]
+        num_computed_tokens = req_data.num_computed_tokens[i]
+        new_block_ids = req_data.new_block_ids[i]
+        resumed_from_preemption = req_data.resumed_from_preemption[i]
+        # Update the cached states.
+        # 更新请求中已经计算过的tokens
+        req_state.num_computed_tokens = num_computed_tokens
+        
+        if not resumed_from_preemption:
+            # 如果当前请求是之前执行过
+            # Append the new blocks to the existing block IDs.
+            for block_ids, new_ids in zip(req_state.block_ids,
+                                          new_block_ids):
+                block_ids.extend(new_ids)
+        else:
+            # 如果当前请求是之前执行过但是被剥夺的
+            # The request is resumed from preemption.
+            # Replace the existing block IDs with the new ones.
+            req_state.block_ids = new_block_ids
+        req_index = self.input_batch.req_id_to_index.get(req_id)
+        if req_index is None:
+            # The request is not in the persistent batch.
+            # The request was either preempted and resumed later, or was not
+            # scheduled in the previous step and needs to be added again.
+            req_ids_to_add.append(req_id)
+            continue
+增加 block 页表
+对于一个已存在的请求（如下图所示），最重要的一项操作就是在每次调度执行前对其页表进行更新。例如，假设该请求在之前的调度中使用了 3 个 block，且每个 block 的大小为 2，则其最多可容纳 6 个 token。若本次调度需要处理一个新的 token（即第 7 个 token），而当前的页表容量已不足以容纳该 token 所需的 KV Cache 存储空间，就必须为该请求分配一个新的 block，并将其 block ID 添加到 InputBatch 中对应请求的页表记录中。
+因此，系统会执行相应的 block 分配与页表更新流程，确保该请求在后续推理过程中能够正确访问新增的显存块。整个过程如图所示。
+暂时无法在飞书文档外展示此内容
+def _update_states(self, scheduler_output: "SchedulerOutput") -> None:
+    ...
+    ...
+    self.input_batch.num_computed_tokens_cpu[req_index] = (
+                    num_computed_tokens)
+    self.input_batch.block_table.append_row(new_block_ids, req_index)
+我们需要在新一轮调度开始之前，为 input_batch 中的特定请求新增一个 block ID。对于一个全新的请求而言，除了需要创建新的块表（block table）外，其余所有初始化操作都集中在 add_request 函数中完成，为请求增加显存块的操作就是体现如下的代码中：
+if not resumed_from_preemption:
+    if new_block_ids is not None:
+        # 将新块追加到现有块ID中
+        for block_ids, new_ids in zip(req_state.block_ids, new_block_ids):
+            block_ids.extend(new_ids)
+暂时无法在飞书文档外展示此内容
+无论是本轮首次被调度的新请求，还是因资源限制曾被抢占、当前重新恢复执行的请求，都将通过调用 add_request 函数，重建其在后续模型执行过程中所需的完整上下文信息。
+这些关键信息主要包括：token 序列、块表映射、采样参数、已生成 token 列表以及对应的内存索引等。具体实现细节可参考 InputBatch 类中的 add_request 函数。
+暂时无法在飞书文档外展示此内容
+2.3 模型输入构建
+这一节关注 class GPUModelRunner 中的 _prepare_inputs 函数，输入就是上个阶段更新完毕的 inputBatch
+当请求在上一阶段通过 _update_states 函数完成状态更新后，接下来需要根据最新的状态信息，准备模型执行所需的各种输入数据。其中一项关键操作是：将更新后的块表（block table）从 CPU 拷贝到 GPU。该块表随后会被 Attention 算子读取，用以确定每个输入请求（序列）中各个 token 对应的 KV Cache 在显存中的物理存储位置。
+例如，在新一轮执行中，当处理请求 1 时，模型中的算子，尤其是Attention算子需要知道该请求当前占用了哪些显存块（block IDs），以及每个请求在本轮调度中需要处理的 token 数量。
+准备输入
+如下图所示，Attention 算子接收到的一个关键输入是 query_start_loc，它表示每个请求中实际需要计算的 token 数量的前缀和。通过这一数组，我们可以准确定位每个请求在当前批次中的 token 起始位置。
+例如，若 query_start_loc = [0, 1, 4, 6, 9, 16]，则说明：
+- 第一个请求的 token 从索引 0 开始；
+- 第二个请求从索引 1 开始；
+- 第三个请求从索引 4 开始；
+- 以此类推。
+暂时无法在飞书文档外展示此内容
+因此，query_start_loc 的作用是为每个请求划分出其在整体序列中的“边界”，从而实现多请求并行处理时的精确寻址。接下来我们分析 Attention 算子的计算流程：
+1. 假设本次调度共需处理 16 个 token，这些 token 来自 5 个不同的序列（seq），系统会将所有 token ID 以一维扁平化的方式存储在一个连续数组中。也就是说，该一维数组按顺序拼接了所有请求的 token IDs。
+2. 经过词嵌入（embedding）操作后，这些 token IDs 被映射为对应的嵌入向量，形成一个形状为 [total_num_tokens, hidden_dim] 的张量，其中 hidden_dim 表示每个 token 映射后的向量维度。
+3. 为了从这个统一的 embedding 张量中提取属于各个请求的子序列，就需要借助 query_start_loc。以第二个请求（index=1）为例，其对应的 embedding 向量范围为：
+embeddings[query_start_loc[1] : query_start_loc[2], :]  # 即 embeddings[1:4, :]
+其形状为 [3, hidden_dim]，恰好对应该请求的 3 个 token 的嵌入表示。由此，query_start_loc 成功实现了对不同请求 token 的高效切分和定位。
+暂时无法在飞书文档外展示此内容
+综上所述，上述所有准备工作都是为了支持 PagedAttention 机制的高效运行。PagedAttention 需要准确知道每个请求的 token 在全局序列中的起始和结束位置，从而能够从扁平化的一维 input_token_ids 序列中精确定位并提取出该请求对应的 embedding 向量。
+具体而言，query_start_loc 提供了每个请求 token 的起始偏移（通过前缀和形式），结合其长度即可确定范围；而 input_token_ids 则是按请求顺序拼接后的所有输入 token ID 扁平数组。借助这两个结构，系统可在模型执行时快速构建各请求的输入表示，并为后续的 KV Cache 地址映射（如 slot mapping）打下基础。
+接下来，我们将详细分析 input_token_ids 和 query_start_loc 的具体计算方式。self.input_batch.token_ids_cpu_tensor.flatten() 的维度是 一维张量，长度为 max_num_reqs × max_model_len。而token_indices的计算方式如下：
+token_indices = (positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1])
+- 请求0的第5个token: position=5, 请求0的block id =0 → index = 5 + 0×M = 5
+- 请求1的第3个token: position=3, 请求1的block id =1 → index = 3 + 1×M = 3 + 32 = 35
+- 请求2的第7个token: position=7, 请求2的block id = 2  → index = 7 + 2×M = 7 + 64 = 71
+这里的M就是每个请求最长的 max_model_len 长度的token序列空间，这里假设M等于32，所以在index_select的时候我们直接用以上的5, 35, 71这几个索引从tokens_ids_cpu_tensor中获取对应的token id放入到input_ids_cpu。
+暂时无法在飞书文档外展示此内容
+torch.index_select(self.input_batch.token_ids_cpu_tensor.flatten(),
+                   0,
+                   torch.from_numpy(token_indices),
+                   out=self.input_ids_cpu[:total_num_scheduled_tokens])
+此处的 input_ids_cpu 即为前述用于存放 token 的一维数组。如图所示，系统通过 token_indices 索引，将 token_ids_cpu_tensor 中有效的 token 按调度顺序提取并搬运到 input_ids_cpu 中，从而构成当前调度步实际需要处理的输入 token 序列。我们举个简单的例子：
+ token_ids_cpu_tensor是一个在 CPU 上的大数组，存着所有正在处理的请求的 Token ID。
+- 请求 A：目前存了 4 个 Token: [101, 102, 103, 104]
+- 请求 B：目前存了 3 个 Token: [201, 202, 203]
+在 CPU 内存里，它们可能是这样连续排布的：[101, 102, 103, 104, 201, 202, 203, 0, 0, ...]，
+假设这一轮调度（Batch），我们要处理以下内容，也就是数组中高亮的部分。
+1. 请求 A 的最后 2 个 Token（需要做 Prefill 后的最后计算或 Decode）。
+2. 请求 B 的全部 3 个 Token。
+系统会算出当前 Batch 需要的 Token 在缓存池中的“绝对位置”：
+- 请求 A 的索引 2 和 3（即 103, 104）
+- 请求 B 的索引 4, 5, 6（即 201, 202, 203）
+所以，token_indices_tensor = [2, 3, 4, 5, 6]，下一步就是用这里的索引token_indices_tensor去token_ids_cpu_tensor中获取对应的token。而 query_start_loc 则如同每个请求所对应 token 区域之间的“界碑”，记录了各个请求在该扁平化序列中的起始位置，用于在后续计算中区分不同请求的数据范围，实现高效、边界透明的并行处理。
+暂时无法在飞书文档外展示此内容
+暂时无法在飞书文档外展示此内容
+准备 token 和显存块的映射
+需要明确的是，显存分块管理主要是针对 KV Cache 的管理。每个 block 的大小为 block_size（单位：token 数），每个 block 可存储最多 block_size 个 token 的 KV 值。整个 KV Cache 的显存空间大小为：num_layers × num_blocks × block_size × num_kv_heads × head_size × 2 × dtype，其中 2 表示 K 和 V 两个矩阵，dtype 为数据类型所占字节数。
+我们定义单个 page 的大小为：page_size = block_size × num_kv_heads × head_size × 2，即每一 layer 中一个 block 所占用的 KV Cache 空间。每层中所有 block 的总空间为 num_blocks × page_size。
+由于一个 block 最多可存放 block_size 个 token 的 KV Cache，而每个 token 占用连续的一行空间，因此要定位某个 token 在其所在 block 中的存储位置，还必须知道它在该 block 内的偏移量（offset），即该 token 是当前 block 中的第几个 token。
+暂时无法在飞书文档外展示此内容
+我们还是以这里的请求作为一个例子，每个请求有唯一的 req_id，且最多可占用 self.max_num_blocks_per_req 个 block，对应图中的划分。
+要获取当前请求（如 req1）中被调度 token 对应的 block，确定当前请求对应的 block 表索引。其中 positions 是待调度 token 在序列中的偏移量。例如，对于请求 req1，当前处理第 3 到第 5 个 token，positions = [3, 4, 5]。
+1. 首先通过 positions // self.block_size 计算每个 token 所属的 block 索引，得到逻辑 block 号；
+2. 然后结合 req_idx（请求在调度队列中的索引），在 self.block_table[req_idx] 中查找对应的物理 block ID。
+3. 但是如前所述，除了确定 token 所属的 block 偏移外，还需确定其在 block 内的具体位置。因此，我们使用 positions % self.block_size 来计算每个 token 在对应 block 中的偏移量。
+暂时无法在飞书文档外展示此内容
+def compute_slot_mapping(self, req_indices: np.ndarray,
+                             positions: np.ndarray) -> None:
+    # E.g., [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
+    # -> [0, 0, K, K, K + 1, K + 1, K + 2, 2 * K, 2 * K, 2 * K + 1]
+    # where K is the max_num_blocks_per_req and the block size is 2.
+    # NOTE(woosuk): We can't simply use `token_indices // block_size`
+    # here because M (max_model_len) is not necessarily divisible by
+    # block_size.
+    # 确定块偏移
+    block_table_indices = (req_indices * self.max_num_blocks_per_req +
+                               positions // self.block_size)
+    block_numbers = self.block_table_np.ravel()[block_table_indices]
+    block_offsets = positions % self.block_size
+    np.add(block_numbers * self.block_size,
+           block_offsets,
+           out=self.slot_mapping_np[:req_indices.shape[0]])
+至此，我们已确定以下关键变量：
+1. q_start_loc：每个请求中当前请求 token 的起始位置（相对于请求的总序列）
+2. num_computed_tokens：每个请求中已被计算过的 token 数量（即已处理的历史 token 数）
+3. num_reqs：当前批次中的请求数量
+4. block_table：请求到 KV Cache 显存块的映射表，记录每个请求的逻辑 block 到物理 block 的映射
+5. slot_mapping：每个 token 对应的物理 block ID 及其在 block 内偏移的映射关系，用于在 PagedAttention 中定位实际存储位置
+暂时无法在飞书文档外展示此内容
+另外还有一点刚才已经说的，就是一个请求会和多个block绑定，请求和block块的映射关系被存放在block_table这一结构当中。
+暂时无法在飞书文档外展示此内容
+2.4 总结
+在本节课程中，请求调度的结果 scheduler_output 经历了从 _update_states 到 _prepare_input，再到模型执行阶段的完整流程。
+1. 在 _update_states 阶段，系统根据 SchedulerOutput 更新 ModelRunner 内部维护的请求状态和批处理结构（主要是 input_batch），确保其准确反映当前调度轮次的实际请求集合与资源分配情况。具体操作包括：
+  1. 清理已完成的请求
+  2. 移除本轮未被调度的请求
+  3. 更新 block_table，并处理新增或恢复的请求等。该阶段的核心目标是确定每个请求所使用的物理 block ID，以及各个 token 在对应 block 中的块内偏移，为后续 PagedAttention 机制提供地址映射基础。
+2. 进入 _prepare_input 阶段后，系统基于 _update_states 所更新的状态，构建并填充模型前向传播所需的所有 GPU 张量，包括 input_ids、block_table、slot_mapping、query_start_loc 等关键元数据。这些张量将作为模型执行时的输入，驱动 Attention 算子正确访问分布式存储的 KV Cache。
+for req_i in range(seq_lens.size(0)):
+    start = query_start_loc[req_i].item()
+    end   = query_start_loc[req_i + 1].item()
+    length = seq_lens[req_i].item()
+    # 切分每个请求中对应token
+    req_k = k[start:end]         
+    req_v = v[start:end]
+    # 获取该请求所有的block
+    blocks = block_table[req_i]   
+
+    for blk_idx in range((length + block_size - 1) // block_size):
+        # 获取当前的
+        blk_id = blocks[blk_idx].item()
+        pos_in_blk = blk_idx * block_size         
+        chunk_len = min(block_size, length - pos_in_blk)
+        if chunk_len <= 0:
+            break
+
+        global_token_offset = start + pos_in_blk         
+        slot = slot_mapping[global_token_offset : global_token_offset + chunk_len]  
+        slot_in_block = slot % block_size                
+        for token_idx in range(chunk_len):
+            k_cache[blk_id, 0, :, slot_in_block[token_idx]] = req_k[pos_in_blk + token_idx]
+            v_cache[blk_id, 1, :, slot_in_block[token_idx]] = req_v[pos_in_blk + token_idx]
+为了更深入理解 PagedAttention 为何需要上述信息，下面我们通过一段伪代码展示其整体执行流程。第一部分模拟的是 Prefill 阶段对 KV Cache 的写入过程：
+1. 使用 query_start_loc 确定每个请求的起始和结束位置当前输入 input_token_ids 经过 embedding 后得到形状为 [total_num_tokens, hidden_dim] 的嵌入向量。经过线性变换 $$ \text{query} = \text{input} \times W_q $$ 和 $$ \text{key} = \text{input} \times W_k $$ 后，得到的 key 和 value 张量维度为 [total_num_tokens, dim]，其中 W_k 的维度为 [hidden_dim, dim]。由于多个请求的 token 被扁平化拼接在一起，必须借助 query_start_loc 来切分出每个请求对应的子序列（即 req_k, req_v）。
+2. 获取每个请求的 Key/Value 并写入对应的 KV Cache block对于每个请求，将其计算出的 req_k 和 req_v 写入由 block_table 和 slot_mapping 指定的物理显存位置。由于 req_k 包含该请求所有新 token 的 Key 值，因此写回过程中需依据每个 token 的逻辑位置，通过 slot_mapping 找到其对应的物理 slot（即 block_id * block_size + offset），并将数据写入 kv_cache[block_id] 的相应偏移处。
+以上只是我们为了理解流程写的伪代码，实际的Attention实现过程中加载是和计算同时进行的（FlashAttention），并不会先将所有Key/Value值进行加载再计算。
+参考资料
+- vLLM 架构概览
+- 图解Vllm V1系列2：Executor-Workers架构
+- vLLM V1: A Major Upgrade to vLLM's Core Architecture | vLLM Blog

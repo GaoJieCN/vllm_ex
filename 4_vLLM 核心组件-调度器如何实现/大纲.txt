@@ -1,0 +1,402 @@
+本文深入解析 vLLM 调度器核心机制，涵盖请求接入、优先级策略、资源分配与抢占逻辑，揭示其如何实现高并发、低延迟的高效推理调度。
+调度器 Demo
+为了帮助大家更直观地理解请求调度的整个过程，我们特别设计并实现了一个调度演示Demo。建议在完成本章学习后，再动手运行该示例，深入体会调度机制的工作原理。相关代码位于课程项目目录下的 code/course3/sche.py。
+增加请求到调度器
+暂时无法在飞书文档外展示此内容
+在 AsyncLLMEngine 中，核心推理任务由EngineCoreProc（运行在独立进程）负责执行。由于 vLLM 支持并发处理多个请求，当前时间步调度哪个请求就成为关键问题。
+我们遵循4条调度原则：
+1. 等待时间优先：优先处理等待最久的请求，避免用户因长时间无响应而流失。
+2. 已经开始输出的请求优先：正在生成输出的请求应保持流畅，避免卡顿影响体验。
+3. 新请求次之：尚未开始处理的请求可适当延后，但需控制最大等待时间以防饿死。
+4. 抢占规则：如果需要抢占请求，那么优先选择最晚达到且优先级低的。
+请求从客户端通过ZMQ ROUTER-DEALER 模式异步发送至EngineCoreProc，由其接收并放入self.input_queue。随后，_process_input_queue从队列中消费请求，调用 EngineCore.add_request()，最终将请求注册到调度器 self.scheduler —— 至此，请求正式进入调度生命周期。
+class EngineCoreProc(EngineCore):
+    def _process_input_queue(self):
+        """Exits when an engine step needs to be performed."""
+        waited = False
+        while not self.engines_running and not self.scheduler.has_requests():
+            if logger.isEnabledFor(DEBUG) and self.input_queue.empty():
+                logger.debug("EngineCore waiting for work.")
+                waited = True
+            req = self.input_queue.get()
+            self._handle_client_request(*req)
+
+class EngineCore:
+    def add_request(self, request: Request, request_wave: int = 0):
+        """Add request to the scheduler.
+        
+        `request_wave`: indicate which wave of requests this is expected to
+        belong to in DP case
+        """
+        # Validate the request_id type.
+        if not isinstance(request.request_id, str):
+            raise TypeError(
+                f"request_id must be a string, got {type(request.request_id)}")
+        ...
+        ...
+        self.scheduler.add_request(request)
+当请求被添加到调度器时，self.scheduler.add_request，其初始状态为 WAITING，表示该请求尚未开始处理。由于一个请求可能包含多个 token（例如输入文本 "hi!" 对应两个 token："hi" 和 "!"），vLLM 的设计允许分批处理这些 token —— 即每次仅处理部分 token，而非必须一次性完成全部解码。
+如下图所示在waiting队列中每个请求均未开始调度执行，它们各自有一段prompt，也就是用户的提示输入。其中，每个请求都有一个唯一的请求id（request id）对应。如下图中有3个不同的队列，请求3的prompt输入是"Hi !"。
+暂时无法在飞书文档外展示此内容
+
+暂时无法在飞书文档外展示此内容
+在实际实现中，每个请求的 token 并非以字符串形式存储，而是已转换为整型 ID（即词表索引），作为模型输入直接参与计算。图示中的字符串形式仅用于示意，真实系统中 Request 内部保存的是 token ID 序列（如 [1234, 5678]）。以下是为Scheduler添加一个新的请求。
+class Scheduler(SchedulerInterface):
+    def add_request(self, request: Request) -> None:
+        self.waiting.add_request(request)
+        self.requests[request.request_id] = request
+调度器调度running队列
+在上述步骤中，系统已经接收到来自客户端的一个新请求。接下来，在调度函数中，我们需要对当前所有待处理的请求进行统一调度，依据一定的优先级策略，选择出在当前时间步最适合执行的一个或多个请求。需要注意的是，一个时间步并非只能执行单个请求——多个请求可以并行推进，只要资源允许。这些请求可能处于不同的执行阶段：有些已经生成了部分输出（即用户已收到部分响应），而另一些则仍在等待首个 token 的生成。这里的资源限制主要是以下的两个部分：
+1. 显存：是否有足够的物理 Block 来存放这些请求生成的 Key/Value 缓存。
+2. 系统限制：单步处理的 Token 总数不能超过 GPU 的饱和负载或设定的阈值（例如 max_num_batched_tokens）。
+如图所示，当前系统中的请求可分为两种状态：
+1. 正在执行中的请求(decode)：这类请求已经生成了至少一个输出 token，用户端已有部分内容返回。如请求1，其 prompt 已在之前的步骤中被完整处理，当前只需为其生成下一个 token（即自回归解码阶段）。为了方便起见，我们将它叫做running请求。总的来说，它是一种访存密集型（IO Bound）任务，算力需求低，但对显存带宽（读取 KV Cache）要求极高。最大的特点，每次只生成一个token
+2. 等待首 token 的请求（prefill）：这类请求尚未开始生成输出，通常是因为其输入 prompt 还未被完全处理或尚未被调度执行。如请求2，其prompt（例如Hi!对应的 token 序列）均尚未被处理，调度时需对其进行首次前向计算 —— 可选择一次性处理完整 prompt，或分批处理（取决于系统资源和调度策略），同理将它叫做waiting请求。总的来说，GPU 需要一次性并行计算整个 Prompt 的所有 Token，它能极大地压榨 GPU 的算力，但也会瞬间消耗大量的 KV Cache 显存块。
+优先级：之前提到的，系统会优先保障 Running 请求，因为如果它们被中断，用户会明显感觉到大模型对话输出“卡顿”。也就是先调度running
+暂时无法在飞书文档外展示此内容
+class EngineCore:
+    def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
+        """Schedule, execute, and make output.
+        Returns tuple of outputs and a flag indicating whether the model
+        was executed.
+        """
+        # Check for any requests remaining in the scheduler - unfinished,
+        # or finished and not yet removed from the batch.
+        if not self.scheduler.has_requests():
+            return {}, False
+        scheduler_output = self.scheduler.schedule()
+        ...
+        ...
+在上文中我们说到可能会在一次调度中同时调度来自不同请求的两个序列，这两个序列中的prompt我们可以一次性全部执行完或者当前的系统资源允许的情况下调度所有需要推理的token数量，那么为了控制系统的负载也可以设置参数来控制当前被调度的token数量，让一个时间步中被推理执行的token控制在一定的范围内，也就是token budget。
+如下图所示，如果我们当前控制的系统负载是3，也就是在一个时间长度内能处理的token数量不能超过3，另外以处理过的请求优先的话，会优先处理请求1（request 1）中的token。在本轮时间步长中我们需要处理请求1的最后一个token，请求2的所有token，它们两个序列加起来需要处理的token数量不会超过一轮中的最大负载，也就是3。因此它们均可以得到执行。
+假设此时又来了一个 Request 3（需要 5 个 Token），但是由于 token_budget 已经归零（3 - 1 - 2 = 0），Request 3 将继续留在 waiting 队列中，等待下一个时间步。
+暂时无法在飞书文档外展示此内容
+（什么是chunked prefill?)
+
+首先我们需要调度的是已经在执行的请求，也就是在running队列中的请求。
+在上文我们提到，调度器可在单个时间步内并行调度多个请求的序列。这些序列可能处于不同阶段：有的在执行 prompt 预填充（prefill），有的在生成下一个 token（decode）。为控制系统负载与显存压力，vLLM 支持通过参数（如token_budget）限制单步可处理的最大 token 总数。调度器会动态组合多个请求，使总 token 数不超过该阈值，同时尽可能提升 GPU 利用率。例如，假设当前系统设置最大批处理 token 数为 3：
+1. 请求1（decode 阶段）：只需生成 1 个 token。
+2. 请求2（prefill 阶段）：需处理 prompt “Hi!”，共 2 个 token，调度器仍可将两者同时调度。
+ class Scheduler(SchedulerInterface):
+     def schedule(self) -> SchedulerOutput:
+               
+            while req_index < len(self.running) and token_budget > 0:
+                # 开始遍历 running 队列，按 FCFS 顺序处理。
+                request = self.running[req_index]
+                # 当前请求还没有处理过的token数量
+                num_new_tokens = (request.num_tokens_with_spec +
+                                  request.num_output_placeholders -
+                                  request.num_computed_tokens)
+                # 对超长请求进行截断，如有
+                if (0 < self.scheduler_config.long_prefill_token_threshold <
+                        num_new_tokens):
+                    num_new_tokens = (
+                        self.scheduler_config.long_prefill_token_threshold)
+                # 确定当前请求在当前步需要计算的长度
+                num_new_tokens = min(num_new_tokens, token_budget)
+                num_new_tokens = min(num_new_tokens, 
+                                     self.max_model_len - 1 - request.num_computed_tokens)
+                if num_new_tokens == 0:
+                    req_index += 1
+                    continue
+暂时无法在飞书文档外展示此内容
+(这段代码很重要）
+
+当前请求还没有处理过的token数量：
+请求的总tokens数 - 已经计算过的token数 
+对于一个请求当前步需要计算的token数量，有如下的要求：
+1. 不能超过模型约定的生成长度 减去 已经计算过的token数量，也就是self.max_model_len - 1 - request.num_computed_tokens；
+2. 同时也不能超过当前系统的负载token_budget；
+3. 如果超出了系统的切分限制，比如一个请求的输入，如果超出了切分的额限制则对请求进行切分，当前步骤最长只处理long_prefill_token_threshold个token的运算。
+在当前步骤中，我们已经计算出该请求需要处理的 token 数量，即上文提到的 num_new_tokens 。接下来，我们需要为这个请求分配相应数量的 block。也就是：
+new_blocks = self.kv_cache_manager.allocate_slots(...)
+在 vLLM 的内存管理机制中，资源分配的最小单位不是单个 token，而是 block —— 每个 block 可容纳固定数量的 tokens（由 block_size 决定），只需将 num_computed_token 除以 block_size，并向上取整.
+在 vLLM 的调度机制中，显存块（block）的分配需考虑当前系统资源是否充足，可分为以下两种情况：
+- 资源充足：成功分配所需 block，请求继续执行；
+- 资源不足：无法分配足够 block，此时 new_blocks 将为 None，表示分配失败，并启动随后的抢占机制。
+暂时无法在飞书文档外展示此内容
+
+暂时无法在飞书文档外展示此内容
+当分配失败时，系统需通过抢占（preemption）机制腾出资源。具体策略是：从当前正在执行的请求队列（self.running）末尾选择一个请求，将其暂停并释放其占用的所有 block，以便为当前请求腾出空间。
+之所以选择队列末尾的请求，是因为 vLLM 默认采用 先来先服务（FCFS）调度策略 —— 最晚加入执行队列的请求优先级最低，理应最先被抢占，以最小化对已执行较久请求的干扰。抢占流程如下，注意抢占只在对Running队列时发生显存块资源不足的时候进行。
+1. 弹出末尾请求，从 self.running 队列尾部移除，也就是最近才开始执行的请求。
+preempted_req = self.running.pop()
+2. 释放其显存块，释放该请求所占用的所有 KV Cache block，回收显存资源。
+self.kv_cache_manager.free(preempted_req)
+3. 重新入队等待，如果发生了抢占的话，那么需要将被抢占的请求 preempted_req 重新插入到 等待队列（self.waiting）的头部，确保它在资源恢复后能优先被重新调度执行，避免饥饿。
+self.waiting.prepend_request(preempted_req)
+暂时无法在飞书文档外展示此内容
+class Scheduler(SchedulerInterface):
+...
+...
+    while True:
+        # 用于为一个请求分配若干个 KV Cache Block。
+        new_blocks = self.kv_cache_manager.allocate_slots(
+            request,
+            num_new_tokens,
+            num_lookahead_tokens=self.num_lookahead_tokens)
+        # 资源不足，无法分配block
+        if new_blocks is None:
+            # The request cannot be scheduled.
+            # Preempt the lowest-priority request.
+            if self.policy == SchedulingPolicy.PRIORITY:
+                preempted_req = max(
+                    self.running,
+                    key=lambda r: (r.priority, r.arrival_time),
+                )
+                self.running.remove(preempted_req)
+            else:
+                preempted_req = self.running.pop()
+            # 踢出请求preempted_req
+            self.kv_cache_manager.free(preempted_req)
+            preempted_req.status = RequestStatus.PREEMPTED
+            preempted_req.num_computed_tokens = 0
+            if self.log_stats:
+                preempted_req.record_event(
+                    EngineCoreEventType.PREEMPTED, scheduled_timestamp)
+            # 放回 waiting 队列等待恢复，放在队首
+            self.waiting.prepend_request(preempted_req)
+            preempted_reqs.append(preempted_req)
+            if preempted_req == request:
+                # 发现被踢的是自己
+                # No more request to preempt.
+                can_schedule = False
+                break
+        else:
+            # The request can be scheduled.
+            can_schedule = True
+            break
+    if not can_schedule:
+        break
+在当前调度轮次中，我们已为被选中的请求成功分配了所需资源，即存在足够的显存块（block）支持该请求的执行。接下来需要执行的操作包括：记录该请求所使用的 block、统计当前步骤需计算的 token 数量（num_new_tokens），并更新系统的负载状态及剩余 token 预算（token_budget）。
+上述过程即为对 running 队列的调度逻辑。总体而言，调度策略以先来先服务（FCFS）为基本原则，在满足资源条件的前提下尽可能多地调度等待中的请求。当可用资源不足以容纳当前请求时，系统将优先驱逐 running 队列中进入时间最晚（即等待时间最短）的请求——也就是队列末尾的请求，以腾出空间保障更早到达请求的执行。
+当然也有可能在驱逐队列的时候选到当前队列preempted_req == request，那么这种情况意味着当前对running队列的调度失败了。
+ class Scheduler(SchedulerInterface):
+     def schedule(self) -> SchedulerOutput:
+               
+            while req_index < len(self.running) and token_budget > 0:
+                # 开始遍历 running 队列，按 FCFS 顺序处理。
+                request = self.running[req_index]
+                ...
+                ...
+                # 跳过中间的代码
+                # Schedule the request.
+                scheduled_running_reqs.append(request)
+                if request.use_structured_output:
+                  # PERF: in case of chunked prefill,
+                  # request might not include any new tokens.
+                  # Therefore, we might introduce some additional
+                  # cycle to fill in the bitmask, which could be a big no-op.
+                  structured_output_request_ids[request.request_id] = req_index
+                # 记录新分配的 Block IDs
+                req_to_new_block_ids[request.request_id] = (
+                    new_blocks.get_block_ids())
+                # 记录本次调度的 token 数量
+                num_scheduled_tokens[request.request_id] = num_new_tokens
+                # 更新 token 预算
+                token_budget -= num_new_tokens
+                req_index += 1
+暂时无法在飞书文档外展示此内容
+调度器调度waiting队列
+对应prefill阶段的请求
+在以上的流程中，我们调度了running队列中的请求，也就是说我们对已经在运行状态的请求调度了，那么下面要调度的是从没有执行的请求，也就是waiting队列。分为以下的流程，这里的编号和下面代码中的编号是保持一致的:
+1. 对waiting请求调度有一个前提，也就是在调度running队列的时候没有发生资源剥夺的情况，只有不发生资源剥夺，也就是preempted_reqs不为空才会对waiting请求进行调度；
+2. 对waiting请求调度的前提条件就是当前的系统负载还没有满，也就是token_budget大于0，也就是当前步还有余量为waiting队列进行调度；
+3. 对于一个waiting请求来说，我们也要获取它之中已经计算过的token的数量，对于上图中的请求2，这里请求2正处于waiting状态，它的已经计算过的token数量等于0，也就是num_computed_tokens等于0。另外如果使用了前缀缓存，也就是Prefix Caching，即使 Request 2 刚到（处于 WAITING 状态），如果它的 Prompt 开头和之前的请求重合（比如都是“请翻译以下段落：...”），那么它的 num_computed_tokens 就不再是 0，而是缓存命中的长度。
+4. 当前请求还需要再计算的token数量num_new_tokens，也就是总数减去 num_computed_tokens，同理也要确保当前还要计算的token数不超过系统的负载。
+暂时无法在飞书文档外展示此内容
+ class Scheduler(SchedulerInterface):
+     def schedule(self) -> SchedulerOutput:
+        # 1. 如果现在调度running的时候，没有对其他请求进行剥夺的情况下才会调度
+        if not preempted_reqs:
+            # 2. 对waiting请求进行调度
+            while self.waiting and token_budget > 0:
+                if len(self.running) == self.max_num_running_reqs:
+                    break
+                   
+                request = self.waiting.peek_request()
+               
+                num_external_computed_tokens = 0
+                load_kv_async = False
+                # Get already-cached tokens.
+                # 3.1 判断当前请求是否有已经计算过的token
+                if request.num_computed_tokens == 0:
+                    # Get locally-cached tokens.
+                    # 是否能够匹配中已经计算过的其他显存块
+                    new_computed_blocks, num_new_local_computed_tokens = \
+                        self.kv_cache_manager.get_computed_blocks(
+                            request)
+                    # Get externally-cached tokens if using a KVConnector.
+                    # 如果有外部存储（比如分布式存储或内存交换），还会去查外部缓存
+                    if self.connector is not None:
+                        num_external_computed_tokens, load_kv_async = (
+                            self.connector.get_num_new_matched_tokens(
+                                request, num_new_local_computed_tokens))
+                    # Total computed tokens (local + external).
+                    # 3.2 计算当前请求已经计算过的token数量，本地加外部，这部分Token是不需要重新计算的
+                    num_computed_tokens = (num_new_local_computed_tokens +
+                                           num_external_computed_tokens)
+                # KVTransfer: WAITING reqs have num_computed_tokens > 0
+                # after async KV recvs are completed.
+                else:
+                    # 3.2 计算当前请求已经计算过的token数量
+                    new_computed_blocks = (
+                        self.kv_cache_manager.create_empty_block_list())
+                    num_new_local_computed_tokens = 0
+                    num_computed_tokens = request.num_computed_tokens
+               
+                # KVTransfer: loading remote KV, do not allocate for new work.
+                if load_kv_async:
+                    assert num_external_computed_tokens > 0
+                    num_new_tokens = 0
+                # Number of tokens to be scheduled.
+                else:
+                    # 4. 计算当前请求还需要计算的token数量
+                    num_new_tokens = request.num_tokens - num_computed_tokens
+                    ...
+                    ...
+                    num_new_tokens = min(num_new_tokens, token_budget)
+对应上方代码处的注释：
+1. 在上面我们选中了一个待执行也就是waiting中的队列，选中之后需要做的事情就是为它申请显存块；
+2. 从waiting队列中删除当前请求并加入到running队列中
+3. 同上
+4. 我们需要将当前的请求所需要计算的token数量，用到的block放入到对应的位置中，分别是num_scheduled_tokens和req_to_new_block_ids，都可以通过唯一的请求id来获取请求需要用到的token数量以及当前请求应用到的block编号。同时也包括修改当前请求的状态等。
+暂时无法在飞书文档外展示此内容
+class Scheduler(SchedulerInterface):
+     def schedule(self) -> SchedulerOutput:
+        if not preempted_reqs:
+          
+        while self.waiting and token_budget > 0:
+            ...
+            ...
+            # 1. 为选中的请求申请显存块
+            new_blocks = self.kv_cache_manager.allocate_slots(
+                request,
+                num_new_tokens + num_external_computed_tokens,
+                num_new_local_computed_tokens,
+                new_computed_blocks,
+                num_lookahead_tokens=effective_lookahead_tokens,
+                delay_cache_blocks=load_kv_async,
+            )
+            if new_blocks is None:
+                # The request cannot be scheduled.
+                break
+            
+            # 2. 从waiting队列中删除这一请求
+            request = self.waiting.pop_request()
+            
+            # 3. 加入到running队列中
+            req_index += 1
+            self.running.append(request)
+     
+            if request.status == RequestStatus.WAITING:
+                scheduled_new_reqs.append(request)
+            elif request.status == RequestStatus.PREEMPTED:
+                scheduled_resumed_reqs.append(request)
+            else:
+                raise RuntimeError(
+                    f"Invalid request status: {request.status}")
+            # 4. 修改对应的状态和系统的负载数量
+            req_to_new_block_ids[request.request_id] = (
+                self.kv_cache_manager.get_block_ids(request.request_id))
+            num_scheduled_tokens[request.request_id] = num_new_tokens
+            token_budget -= num_new_tokens # 更新系统当前step的负载
+            request.status = RequestStatus.RUNNING
+            request.num_computed_tokens = num_computed_tokens
+在以上的流程中，调度函数已经结束了对本步需要进行调度的请求进行了调度，包括从waiting和running队列中获取并且保证所需要计算的token数量不超过token_budget，那么下面要做的工作就是对这些即将被调度执行的请求进行统计：
+1. 统计本轮需要计算的tokens的数量，目的是为了让它不超过系统设置的限制以及当前调度的队列数量，均不超过系统的限制；
+2. 统计本轮需要执行的请求中用到的显存块，显存块也就是block，它可以用于存放大于1个token对应的kv cache，统计的信息还包括：
+  1. 本轮被调度且全新的请求，也就是之前没有运行过的请求，也就是在上一轮之前状态为waiting的请求，这些请求通常没有可以复用的缓存（同时也有可能通过Prefix Caching命中），需要从头计算提示词，对应着scheduled_new_reqs；
+  2. 本轮被调度执行但是之前已经有过执行的请求，包括scheduled_running_reqs以及之前执行过但是因为系统的负载问题被剥夺执行的请求，也就是scheduled_resumed_reqs；以及它们对应的请求用到的显存块block；
+    - scheduled_new_reqs：主要是 Prefill（预填充）任务。
+    - scheduled_running_reqs：主要是 Decode（解码）任务。
+    - scheduled_resumed_reqs：被抢占后恢复的任务（可能需要重新进行 Prefill）。
+  3. 其他还有就是其他的辅助信息，包括本步中所有token的数量，用于监控和判断批次的大小。
+总的来说SchedulerOutput 是一个数据传输对象，它封装了调度器所有的决策。
+1. 做什么：哪些请求需要执行（scheduled_*_reqs）
+2. 做多少：每个请求要计算多少token（num_scheduled_tokens）
+3. 显存块：另外就是在这些请求执行的时候需要用到哪些显存块存放kv-cache，也就是new_reqs_data
+没有这个结构化的输出，执行引擎就无法知道该如何高效、正确地执行模型计算。它是连接调度逻辑和计算执行的关键桥梁。
+class Scheduler(SchedulerInterface):
+     def schedule(self) -> SchedulerOutput:
+        ...
+        ...
+        # 1. 统计本轮中需要计算的token数量
+        total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+        assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+        assert token_budget >= 0
+        assert len(self.running) <= self.max_num_running_reqs
+        # Since some requests in the RUNNING queue may not be scheduled in
+        # this step, the total number of scheduled requests can be smaller than
+        # len(self.running).
+        assert (len(scheduled_new_reqs) + len(scheduled_resumed_reqs) +
+                len(scheduled_running_reqs) <= len(self.running))
+        # Get the longest common prefix among all requests in the running queue.
+        # This can be potentially used for cascade attention.
+        num_common_prefix_blocks = [0] * len(
+            self.kv_cache_config.kv_cache_groups)
+        if self.running:
+            any_request = self.running[0]
+            num_common_prefix_blocks = (
+                self.kv_cache_manager.get_num_common_prefix_blocks(
+                    any_request, len(self.running)))
+        grammar_bitmask = self.structured_output_manager.grammar_bitmask(
+            self.requests,
+            structured_output_request_ids,
+            scheduled_spec_decode_tokens,
+        )
+        # 2. 统计要执行的block块
+        # Construct the scheduler output.
+        new_reqs_data = [
+            NewRequestData.from_request(req,
+                                        req_to_new_block_ids[req.request_id])
+            for req in scheduled_new_reqs
+        ]
+        cached_reqs_data = self._make_cached_request_data(
+            scheduled_running_reqs,
+            scheduled_resumed_reqs,
+            num_scheduled_tokens,
+            scheduled_spec_decode_tokens,
+            req_to_new_block_ids,
+        )
+        scheduler_output = SchedulerOutput(
+            scheduled_new_reqs=new_reqs_data,
+            scheduled_cached_reqs=cached_reqs_data,
+            num_scheduled_tokens=num_scheduled_tokens,
+            total_num_scheduled_tokens=total_num_scheduled_tokens,
+            scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
+            scheduled_encoder_inputs=scheduled_encoder_inputs,
+            num_common_prefix_blocks=num_common_prefix_blocks,
+            # finished_req_ids is an existing state in the scheduler,
+            # instead of being newly scheduled in this step.
+            # It contains the request IDs that are finished in between
+            # the previous and the current steps.
+            finished_req_ids=self.finished_req_ids,
+            free_encoder_input_ids=self.encoder_cache_manager.get_freed_ids(),
+            structured_output_request_ids=structured_output_request_ids,
+            grammar_bitmask=grammar_bitmask,
+        )
+       
+       
+        self._update_after_schedule(scheduler_output)
+        return scheduler_output
+调度执行之后
+我们在之前的步骤中选择当前步长需要计算出哪些请求，以及这些请求需要用到的显存块，那么随后我们就要对请求的状态进行更新，包括对某个请求已经执行计算过的token数量进行更新，也就是_update_after_schedule对应的流程，它主要的工作就是更新当前被调度的请求中已经计算的token数量。
+class Scheduler(SchedulerInterface):
+    def _update_after_schedule(
+        self,
+        scheduler_output: SchedulerOutput,
+    ) -> None:
+      
+        for req_id, num_scheduled_token in num_scheduled_tokens.items():
+            request = self.requests[req_id]
+            request.num_computed_tokens += num_scheduled_token
+也就是说，在 schedule() 函数运行完之后，调度器已经决定了在接下来的 GPU 推理步骤中，每个请求要算多少个 Token（即 num_scheduled_token）。但是，请求对象（Request）内部的状态并不会自动改变。
+如果不手动更新，那么在下一个调度步（Step）开始时，调度器会以为这些 Token 还没算过，从而导致重复调度或状态混乱。
+总结
+1. 请求接入与初始状态：客户端请求通过 ZMQ 异步发送至 EngineCoreProc，经由 input_queue 被消费后调用 add_request，加入调度器的 waiting 队列，状态设为 WAITING。
+2. 调度优先级原则：遵循“已激活请求优先、等待时间最长优先、新请求次之”的策略，保障生成连续性并防止请求饿死。
+3. Running 队列调度：优先处理正在运行的请求（decode 阶段），按 FCFS 顺序为其分配 KV Cache block，若资源不足则抢占 running 队列末尾请求，释放显存并将其移回 waiting 头部。
+4. Waiting 队列调度：仅当无抢占且 token_budget > 0 时，从 waiting 中取出请求，完成 block 分配后转入 running 队列，状态更新为 RUNNING。
+5. 资源与负载控制：通过 token_budget 限制单步总 token 数，支持超长 prompt 切分处理，确保 GPU 利用率与显存使用的平衡。
+6. 调度输出与状态更新：生成 SchedulerOutput，包含待执行请求、token 数量、block 分配等信息；随后更新各请求的 num_computed_tokens，完成调度闭环。
